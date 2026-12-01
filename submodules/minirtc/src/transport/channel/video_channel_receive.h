@@ -18,7 +18,6 @@ class VideoChannelReceive : public MediaChannel {
  public:
   VideoChannelReceive();
   VideoChannelReceive(const std::string &channel_name, uint32_t ssrc,
-                      uint32_t rtx_ssrc,
                       std::shared_ptr<SystemClock> clock,
                       std::shared_ptr<IceAgent> ice_agent,
                       std::shared_ptr<IOStatistics> ice_io_statistics,
@@ -28,26 +27,12 @@ class VideoChannelReceive : public MediaChannel {
   virtual ~VideoChannelReceive();
 
  public:
-  void Initialize(rtp::PAYLOAD_TYPE payload_type) override;
-  void SetFecEnabled(bool enabled) override { fec_enabled_ = enabled; }
-  void Destroy() override;
+  void Initialize(rtp::PAYLOAD_TYPE payload_type);
+  void Destroy();
 
-  void SetAbsoluteSendTimeExtensionId(
-      std::optional<uint8_t> extension_id) override;
+  int OnReceiveRtpPacket(const char *data, size_t size);
 
-  int OnReceiveRtpPacket(const char *data, size_t size) override;
-
-  void RequestKeyFrame() override;
-
-  void OnRttUpdate(int64_t rtt_ms) override;
-  void OnClockOffset(int64_t offset_us, int64_t rtt_us) override;
-  void ResetClockOffset() override;
-
-  /// Returns false while the decode consumer is behind; completed frames stay
-  /// queued in that case. Settable before or after Initialize().
-  void SetFrameAdmissionFunc(std::function<bool(bool is_keyframe)> frame_admission);
-
-  void OnSenderReport(const SenderReport &sender_report) override {
+  void OnSenderReport(const SenderReport &sender_report) {
     if (rtp_video_receiver_) {
       rtp_video_receiver_->OnSenderReport(sender_report);
     }
@@ -56,13 +41,9 @@ class VideoChannelReceive : public MediaChannel {
  private:
   std::string channel_name_;
   uint32_t ssrc_ = 0;
-  bool fec_enabled_ = false;
-  uint32_t rtx_ssrc_ = 0;
   std::shared_ptr<IceAgent> ice_agent_ = nullptr;
   std::shared_ptr<IOStatistics> ice_io_statistics_ = nullptr;
   std::unique_ptr<RtpVideoReceiver> rtp_video_receiver_ = nullptr;
-  std::optional<uint8_t> abs_send_time_ext_id_;
-  std::function<bool(bool is_keyframe)> frame_admission_;
   std::function<void(std::unique_ptr<ReceivedFrame>)>
       on_receive_complete_frame_ = nullptr;
 

@@ -7,7 +7,6 @@
 #ifndef _RESOLUTION_ADAPTER_H_
 #define _RESOLUTION_ADAPTER_H_
 
-#include <utility>
 #include <vector>
 
 #include "minirtc.h"
@@ -18,68 +17,57 @@ namespace minirtc {
 
 class ResolutionAdapter {
  public:
-  ResolutionAdapter(MiniRtcVideoQuality video_quality, int video_frame_rate,
-                    MiniRtcVideoContentType video_content_type =
-                        MiniRtcVideoContentType::ScreenContent,
-                    MiniRtcVideoDegradationPreference video_degradation_preference =
-                        MiniRtcVideoDegradationPreference::MaintainResolution);
+  ResolutionAdapter(VideoQuality video_quality);
   ~ResolutionAdapter();
 
  public:
   int GetResolution(int target_bitrate, int current_width, int current_height,
                     int* target_width, int* target_height);
 
-  // Prefer 720p for the first desktop frame, respecting source and quality
-  // limits. Other aspect ratios use the same pixel budget without upscaling.
-  int GetStartupResolution(int source_width, int source_height,
-                           int* target_width, int* target_height) const;
-
-  static std::pair<int, int> MinimumResolution(int source_width, int source_height);
-
-  int ResolutionDowngrade(const MiniRtcVideoFrame* video_frame, int target_width,
-                          int target_height, MiniRtcVideoFrame* scaled_frame);
+  int ResolutionDowngrade(const XVideoFrame* video_frame, int target_width,
+                          int target_height, XVideoFrame* scaled_frame);
 
   int ResolutionDowngrade(const RawFrame& video_frame, int target_width,
                           int target_height, RawFrame& scaled_frame);
 
-  std::pair<int, int> GetNextLowerResolution(int current_w, int current_h,
-                                             int source_w, int source_h);
-  std::pair<int, int> GetNextHigherResolution(int current_w, int current_h,
-                                              int source_w, int source_h);
-
  public:
-  std::vector<ResolutionBitrateLimits> GetBitrateLimits() const;
-  int GetMaxPixelsForQuality() const;
+  std::vector<ResolutionBitrateLimits> GetBitrateLimits() {
+    if (video_quality_ == QualityHigh) {
+      return {
+          {320, 180, 30'000, 80'000, 150'000},               // 180p
+          {480, 270, 80'000, 150'000, 250'000},              // 270p
+          {640, 360, 150'000, 250'000, 400'000},             // 360p
+          {960, 540, 300'000, 500'000, 800'000},             // 540p
+          {1280, 720, 500'000, 800'000, 1'200'000},          // 720p
+          {1920, 1080, 800'000, 1'200'000, 2'000'000},       // 1080p
+          {2560, 1440, 1'500'000, 2'500'000, 4'000'000},     // 1440p
+          {3840, 2160, 4'000'000, 8'000'000, 1'200'000'000}  // 4K
+      };
+    } else if (video_quality_ == QualityMedium) {
+      return {
+          {320, 180, 30'000, 80'000, 150'000},              // 180p
+          {480, 270, 80'000, 150'000, 250'000},             // 270p
+          {640, 360, 150'000, 250'000, 400'000},            // 360p
+          {960, 540, 300'000, 500'000, 800'000},            // 540p
+          {1280, 720, 500'000, 800'000, 1'200'000},         // 720p
+          {1920, 1080, 800'000, 1'200'000, 2'000'000'000},  // 1080p
+      };
+    } else {
+      return {
+          {320, 180, 30'000, 80'000, 150'000},           // 180p
+          {480, 270, 80'000, 150'000, 250'000},          // 270p
+          {640, 360, 150'000, 250'000, 400'000},         // 360p
+          {960, 540, 300'000, 500'000, 800'000},         // 540p
+          {1280, 720, 500'000, 800'000, 1'000'200'000},  // 720p
+      };
+    }
+  }
 
   int SetTargetBitrate(int bitrate);
 
-  // Call under the transport's adaptation lock. Scaling scratch buffers and
-  // the adapter lifetime remain untouched while the encoder queue uses them.
-  void SetPreferences(MiniRtcVideoQuality quality, int frame_rate,
-                      MiniRtcVideoDegradationPreference preference) {
-    video_quality_ = quality;
-    video_frame_rate_ = frame_rate;
-    video_degradation_preference_ = preference;
-  }
-
- private:
-  // Compute bitrate limits for a single resolution tier.
-  // |is_highest| marks the top tier whose max_bitrate is set to INT_MAX,
-  // signalling "no upper cap" so the encoder is never forced to upgrade.
-  ResolutionBitrateLimits ComputeBitrateLimitsForResolution(
-      int w, int h, bool is_highest) const;
-
-  float GetBitrateCoefficient() const;
-
-  float GetBitrateAlpha() const;
-
  private:
   std::vector<uint8_t> tmp_buffer_;
-  std::vector<uint8_t> scale_scratch_buffer_;
-  MiniRtcVideoQuality video_quality_;
-  int video_frame_rate_;
-  MiniRtcVideoContentType video_content_type_;
-  MiniRtcVideoDegradationPreference video_degradation_preference_;
+  VideoQuality video_quality_;
 };
 }  // namespace minirtc
 

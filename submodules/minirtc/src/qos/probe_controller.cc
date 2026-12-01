@@ -11,8 +11,9 @@
 #include "probe_controller.h"
 
 #include <algorithm>
-#include <cassert>
 #include <cstdint>
+#include <initializer_list>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -21,32 +22,86 @@
 #include "api/units/data_size.h"
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
-#include "bitrate_limits.h"
 #include "log.h"
-#include "packet_loss_tracker.h"
 
 namespace minirtc {
 namespace webrtc {
+
 namespace {
+// Maximum waiting time from the time of initiating probing to getting
+// the measured results back.
 constexpr TimeDelta kMaxWaitingTimeForProbingResult = TimeDelta::Seconds(1);
-constexpr DataRate kDefaultMaxProbingBitrate =
-    DataRate::BitsPerSec(kDefaultMaxNetworkBitrateBps);
+
+// Default probing bitrate limit. Applied only when the application didn't
+// specify max bitrate.
+constexpr DataRate kDefaultMaxProbingBitrate = DataRate::KilobitsPerSec(5000);
+
+// If the bitrate drops to a factor `kBitrateDropThreshold` or lower
+// and we recover within `kBitrateDropTimeoutMs`, then we'll send
+// a probe at a fraction `kProbeFractionAfterDrop` of the original bitrate.
 constexpr double kBitrateDropThreshold = 0.66;
 constexpr TimeDelta kBitrateDropTimeout = TimeDelta::Seconds(5);
 constexpr double kProbeFractionAfterDrop = 0.85;
+
+// Timeout for probing after leaving ALR. If the bitrate drops significantly,
+// (as determined by the delay based estimator) and we leave ALR, then we will
+// send a probe if we recover within `kLeftAlrTimeoutMs` ms.
 constexpr TimeDelta kAlrEndedTimeout = TimeDelta::Seconds(3);
+
+// The expected uncertainty of probe result (as a fraction of the target probe
+// This is a limit on how often probing can be done when there is a BW
+// drop detected in ALR.
 constexpr TimeDelta kMinTimeBetweenAlrProbes = TimeDelta::Seconds(5);
+
+// bitrate). Used to avoid probing if the probe bitrate is close to our current
+// estimate.
 constexpr double kProbeUncertainty = 0.05;
+
+// Use probing to recover faster after large bitrate estimate drops.
+constexpr char kBweRapidRecoveryExperiment[] =
+    "WebRTC-BweRapidRecoveryExperiment";
+
 }  // namespace
 
-ProbeController::ProbeController(bool require_video, RelayQosConfig relay_config)
-    : network_available_(false),
-      enable_periodic_alr_probing_(false),
-      require_video_(require_video),
-      relay_config_(relay_config) {
+ProbeControllerConfig::ProbeControllerConfig()
+    : first_exponential_probe_scale(3.0),
+      second_exponential_probe_scale(6.0),
+      further_exponential_probe_scale(2),
+      further_probe_threshold(0.7),
+      abort_further_probe_if_max_lower_than_current(false),
+      repeated_initial_probing_time_period(TimeDelta::Seconds(5)),
+      initial_probe_duration(TimeDelta::Millis(100)),
+      initial_min_probe_delta(TimeDelta::Millis(20)),
+      alr_probing_interval(TimeDelta::Seconds(5)),
+      alr_probe_scale(2),
+      network_state_estimate_probing_interval(TimeDelta::PlusInfinity()),
+      probe_if_estimate_lower_than_network_state_estimate_ratio(0),
+      estimate_lower_than_network_state_estimate_probing_interval(
+          TimeDelta::Seconds(3)),
+      network_state_probe_scale(1.0),
+      network_state_probe_duration(TimeDelta::Millis(15)),
+      network_state_min_probe_delta(TimeDelta::Millis(20)),
+      probe_on_max_allocated_bitrate_change(true),
+      first_allocation_probe_scale(1),
+      second_allocation_probe_scale(2),
+      allocation_probe_limit_by_current_scale(2),
+      min_probe_packets_sent(5),
+      min_probe_duration(TimeDelta::Millis(15)),
+      min_probe_delta(TimeDelta::Millis(2)),
+      loss_limited_probe_scale(1.5),
+      skip_if_estimate_larger_than_fraction_of_max(0.0),
+      skip_probe_max_allocated_scale(1.0) {}
+
+ProbeControllerConfig::ProbeControllerConfig(const ProbeControllerConfig&) =
+    default;
+ProbeControllerConfig::~ProbeControllerConfig() = default;
+
+ProbeController::ProbeController()
+    : network_available_(false), enable_periodic_alr_probing_(false) {
   Reset(Timestamp::Zero());
 }
-ProbeController::~ProbeController() = default;
+
+ProbeController::~ProbeController() {}
 
 std::vector<ProbeClusterConfig> ProbeController::SetBitrates(
     DataRate min_bitrate, DataRate start_bitrate, DataRate max_bitrate,
@@ -63,10 +118,11 @@ std::vector<ProbeClusterConfig> ProbeController::SetBitrates(
   DataRate old_max_bitrate = max_bitrate_;
   max_bitrate_ =
       max_bitrate.IsFinite() ? max_bitrate : kDefaultMaxProbingBitrate;
-
   switch (state_) {
     case State::kInit:
-      if (network_available_) return InitiateExponentialProbing(at_time);
+      if (network_available_) {
+        return InitiateExponentialProbing(at_time);
+      }
       break;
 
     case State::kWaitingForProbingResult:
@@ -77,24 +133,65 @@ std::vector<ProbeClusterConfig> ProbeController::SetBitrates(
       // estimate then initiate probing.
       if (!estimated_bitrate_.IsZero() && old_max_bitrate < max_bitrate_ &&
           estimated_bitrate_ < max_bitrate_) {
-        return InitiateProbing(at_time, std::vector<DataRate>{max_bitrate_},
-                               false);
+        LOG_WARN("probing complete");
+        return InitiateProbing(at_time, {max_bitrate_}, false);
       }
       break;
   }
   return std::vector<ProbeClusterConfig>();
 }
 
+std::vector<ProbeClusterConfig> ProbeController::OnMaxTotalAllocatedBitrate(
+    DataRate max_total_allocated_bitrate, Timestamp at_time) {
+  const bool in_alr = alr_start_time_.has_value();
+  const bool allow_allocation_probe = in_alr;
+  if (config_.probe_on_max_allocated_bitrate_change &&
+      state_ == State::kProbingComplete &&
+      max_total_allocated_bitrate != max_total_allocated_bitrate_ &&
+      estimated_bitrate_ < max_bitrate_ &&
+      estimated_bitrate_ < max_total_allocated_bitrate &&
+      allow_allocation_probe) {
+    max_total_allocated_bitrate_ = max_total_allocated_bitrate;
+
+    if (!config_.first_allocation_probe_scale) {
+      return std::vector<ProbeClusterConfig>();
+    }
+
+    DataRate first_probe_rate =
+        max_total_allocated_bitrate * config_.first_allocation_probe_scale;
+    const DataRate current_bwe_limit =
+        config_.allocation_probe_limit_by_current_scale * estimated_bitrate_;
+    bool limited_by_current_bwe = current_bwe_limit < first_probe_rate;
+    if (limited_by_current_bwe) {
+      first_probe_rate = current_bwe_limit;
+    }
+
+    std::vector<DataRate> probes = {first_probe_rate};
+    if (!limited_by_current_bwe && config_.second_allocation_probe_scale) {
+      DataRate second_probe_rate =
+          max_total_allocated_bitrate * config_.second_allocation_probe_scale;
+      limited_by_current_bwe = current_bwe_limit < second_probe_rate;
+      if (limited_by_current_bwe) {
+        second_probe_rate = current_bwe_limit;
+      }
+      if (second_probe_rate > first_probe_rate)
+        probes.push_back(second_probe_rate);
+    }
+    bool allow_further_probing = limited_by_current_bwe;
+    LOG_WARN("allow_further_probing {}", allow_further_probing);
+    return InitiateProbing(at_time, probes, allow_further_probing);
+  }
+  if (!max_total_allocated_bitrate.IsZero()) {
+    last_allowed_repeated_initial_probe_ = at_time;
+  }
+
+  max_total_allocated_bitrate_ = max_total_allocated_bitrate;
+  return std::vector<ProbeClusterConfig>();
+}
+
 std::vector<ProbeClusterConfig> ProbeController::OnNetworkAvailability(
     NetworkAvailability msg) {
   network_available_ = msg.network_available;
-  if (!network_available_) {
-    initial_retry_deadline_ = Timestamp::MinusInfinity();
-    probe_episode_.reset();
-    min_valid_probe_id_ = next_probe_cluster_id_;
-    last_probe_result_id_ = -1;
-    last_probe_received_fraction_ = 0;
-  }
 
   if (!network_available_ && state_ == State::kWaitingForProbingResult) {
     state_ = State::kProbingComplete;
@@ -123,10 +220,6 @@ void ProbeController::UpdateState(State new_state) {
 
 std::vector<ProbeClusterConfig> ProbeController::InitiateExponentialProbing(
     Timestamp at_time) {
-  assert(network_available_);
-  assert(state_ == State::kInit);
-  assert(start_bitrate_ > DataRate::Zero());
-
   // When probing at 1.8 Mbps ( 6x 300), this represents a threshold of
   // 1.2 Mbps to continue probing.
   std::vector<DataRate> probes = {config_.first_exponential_probe_scale *
@@ -135,14 +228,15 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateExponentialProbing(
       config_.second_exponential_probe_scale > 0) {
     probes.push_back(config_.second_exponential_probe_scale * start_bitrate_);
   }
-  auto result = InitiateProbing(at_time, probes, true);
-  if (!result.empty() && relay_path_ && relay_config_.initial_retry_limit > 0) {
-    initial_retry_deadline_ =
-        at_time + TimeDelta::Millis(relay_config_.initial_retry_window_ms);
-    initial_probe_rate_ = result.back().target_data_rate;
-    initial_retry_count_ = 0;
+  if (repeated_initial_probing_enabled_ &&
+      max_total_allocated_bitrate_.IsZero()) {
+    last_allowed_repeated_initial_probe_ =
+        at_time + config_.repeated_initial_probing_time_period;
+    LOG_INFO("Repeated initial probing enabled, last allowed probe: {} now: {}",
+             last_allowed_repeated_initial_probe_.ms(), at_time.ms());
   }
-  return result;
+
+  return InitiateProbing(at_time, probes, true);
 }
 
 std::vector<ProbeClusterConfig> ProbeController::SetEstimatedBitrate(
@@ -150,270 +244,60 @@ std::vector<ProbeClusterConfig> ProbeController::SetEstimatedBitrate(
     Timestamp at_time) {
   bandwidth_limited_cause_ = bandwidth_limited_cause;
   if (bitrate < kBitrateDropThreshold * estimated_bitrate_) {
-    if (HasSignificantSettledLoss(at_time) &&
-        at_time - time_last_probing_initiated_ <= ProbeResultWaitTime())
-      RememberCongestedProbe(at_time);
-    last_drop_in_alr_ =
-        alr_start_time_.has_value() ||
-        (alr_end_time_ && at_time - *alr_end_time_ < kAlrEndedTimeout);
     time_of_last_large_drop_ = at_time;
     bitrate_before_last_large_drop_ = estimated_bitrate_;
   }
   estimated_bitrate_ = bitrate;
+  if (state_ == State::kWaitingForProbingResult) {
+    // Continue probing if probing results indicate channel has greater
+    // capacity unless we already reached the needed bitrate.
+    if (config_.abort_further_probe_if_max_lower_than_current &&
+        (bitrate > max_bitrate_ ||
+         (!max_total_allocated_bitrate_.IsZero() &&
+          bitrate > 2 * max_total_allocated_bitrate_))) {
+      // No need to continue probing.
+      min_bitrate_to_probe_further_ = DataRate::PlusInfinity();
+    }
+    DataRate network_state_estimate_probe_further_limit =
+        config_.network_state_estimate_probing_interval.IsFinite() &&
+                network_estimate_ &&
+                network_estimate_->link_capacity_upper.IsFinite()
+            ? network_estimate_->link_capacity_upper *
+                  config_.further_probe_threshold
+            : DataRate::PlusInfinity();
+    LOG_INFO(
+        "Measured bitrate: {} Minimum to probe further: {} upper limit: {}",
+        bitrate.bps(), min_bitrate_to_probe_further_.bps(),
+        network_state_estimate_probe_further_limit.bps());
 
-  return ContinueProbing(at_time);
-}
-
-bool ProbeController::HasSignificantSettledLoss(Timestamp at_time) const {
-  return relay_path_ && relay_config_.probe_settle_ms > 0 &&
-         at_time - last_feedback_time_ <= TimeDelta::Seconds(1) &&
-         settled_packets_ >= 20 && settled_lost_ * 10 >= settled_packets_;
-}
-
-TimeDelta ProbeController::ProbeResultWaitTime() const {
-  if (!relay_path_ || relay_config_.probe_settle_ms <= 0)
-    return kMaxWaitingTimeForProbingResult;
-  // Keep the native one-second deadline unless the bounded RTT/grace window
-  // itself needs longer. Allow one feedback interval after settling, never an
-  // unbounded continuation from an old probe result.
-  const auto settle = ContinuationObservationTime();
-  return std::max(kMaxWaitingTimeForProbingResult,
-                  settle + TimeDelta::Millis(100));
-}
-
-TimeDelta ProbeController::ContinuationObservationTime() const {
-  return std::max({TimeDelta::Millis(relay_config_.probe_settle_ms),
-                   TimeDelta::Millis(relay_config_.continuation_observation_ms),
-                   feedback_rtt_ + PacketLossTracker::GracePeriod(feedback_rtt_)});
-}
-
-bool ProbeController::HasProbeRiskPolicy() const {
-  return relay_path_ && relay_config_.post_probe_observation_ms > 0 &&
-         relay_config_.failed_probe_backoff_ms > 0;
-}
-
-bool ProbeController::IsRecoveringProbeRisk() const {
-  return HasProbeRiskPolicy() && recovery_risk_bitrate_ > DataRate::Zero();
-}
-
-void ProbeController::RecordProbeFailure(Timestamp at_time,
-                                         const char* reason) {
-  if (probe_episode_ && probe_episode_->failed) return;
-  const auto target = probe_episode_ ? probe_episode_->highest_target
-                                    : last_probe_target_;
-  if (target <= DataRate::Zero()) return;
-  if (probe_episode_) probe_episode_->failed = true;
-  last_failed_probe_id_ = next_probe_cluster_id_ - 1;
-  const auto ceiling = target * kProbeFractionAfterDrop;
-  failed_probe_ceiling_ = HasProbeRiskPolicy()
-      ? std::min(failed_probe_ceiling_, ceiling)
-      : (at_time < failed_probe_ceiling_expires_
-             ? std::min(failed_probe_ceiling_, ceiling) : ceiling);
-  int64_t hold_ms = relay_config_.failed_probe_backoff_ms;
-  if (HasProbeRiskPolicy()) {
-    recovery_risk_bitrate_ = std::max(recovery_risk_bitrate_, target);
-    probe_failure_count_ = std::min(probe_failure_count_ + 1, 3);
-    for (int i = 1; i < probe_failure_count_; ++i) hold_ms *= 2;
-    hold_ms = std::min<int64_t>(hold_ms, std::max(
-        relay_config_.failed_probe_backoff_ms,
-        relay_config_.failed_probe_max_backoff_ms));
-  }
-  failed_probe_ceiling_expires_ = at_time + TimeDelta::Millis(hold_ms);
-  next_recovery_probe_time_ = failed_probe_ceiling_expires_;
-  // This restricts new probes only. Delay/loss BWE can retain or increase a
-  // healthy media rate, including above an older failed burst's bound.
-  LOG_DEBUG("Relay probe backoff: id={} failed_target_bps={} ceiling_bps={} "
-            "hold_ms={} failures={} reason={}", last_failed_probe_id_,
-            target.bps(), failed_probe_ceiling_.bps(), hold_ms,
-            probe_failure_count_, reason);
-}
-
-void ProbeController::RememberCongestedProbe(Timestamp at_time) {
-  const int probe_id = next_probe_cluster_id_ - 1;
-  if (!relay_path_ || relay_config_.failed_probe_backoff_ms <= 0 ||
-      last_probe_target_ <= DataRate::Zero() || !IsProbeResultValid(probe_id) ||
-      probe_id == last_adopted_probe_id_ || probe_id == last_failed_probe_id_)
-    return;
-  RecordProbeFailure(at_time, "unadopted_settled_loss");
-}
-
-Timestamp ProbeController::ProbeObservationStartTime() const {
-  return probe_episode_ && !probe_episode_->failed &&
-          probe_episode_->adopted_at.IsFinite()
-      ? probe_episode_->adopted_at : Timestamp::PlusInfinity();
-}
-
-void ProbeController::OnProbeHealthFeedback(
-    Timestamp at_time, Timestamp latest_send_time, DataRate bitrate,
-    bool delay_overuse, bool in_alr, DataSize non_probe_received) {
-  if (!HasProbeRiskPolicy() || !network_available_ || video_paused_ ||
-      !probe_episode_ || probe_episode_->failed ||
-      !probe_episode_->adopted_at.IsFinite()) return;
-  auto& episode = *probe_episode_;
-  if (at_time <= episode.last_feedback ||
-      latest_send_time <= episode.adopted_at ||
-      at_time - latest_send_time > TimeDelta::Seconds(1)) return;
-  const auto deadline = episode.adopted_at +
-      TimeDelta::Millis(relay_config_.post_probe_observation_ms);
-  // A late report must not attribute an unrelated later outage to this burst.
-  if (at_time > deadline + TimeDelta::Millis(500)) {
-    probe_episode_.reset();
-    return;
-  }
-  if (episode.last_feedback.IsFinite() &&
-      at_time - episode.last_feedback > TimeDelta::Seconds(1))
-    episode.overuse_since = Timestamp::MinusInfinity();
-  episode.last_feedback = at_time;
-  episode.non_probe_received += non_probe_received;
-  if (delay_overuse) {
-    if (!episode.overuse_since.IsFinite()) episode.overuse_since = at_time;
-  } else {
-    episode.overuse_since = Timestamp::MinusInfinity();
-  }
-  const bool sustained_overuse = episode.overuse_since.IsFinite() &&
-      at_time - episode.overuse_since >=
-          TimeDelta::Millis(relay_config_.post_probe_overuse_ms);
-  const bool settled_loss = HasSignificantSettledLoss(at_time);
-  if (bitrate < episode.adopted_rate * relay_config_.post_probe_drop_ratio &&
-      ((!in_alr && sustained_overuse) || settled_loss)) {
-    RecordProbeFailure(at_time, settled_loss ? "post_adoption_loss"
-                                             : "post_adoption_delay");
-    return;
-  }
-  if (at_time < deadline) return;
-  // Sparse desktop traffic is unknown, not proof of a capacity ceiling.
-  // Its periodic recovery probes remain available even without this evidence.
-  const auto exercised_bytes = episode.adopted_rate *
-      TimeDelta::Millis(relay_config_.post_probe_observation_ms) * 0.5;
-  const bool healthy = !in_alr && !delay_overuse && !settled_loss &&
-      bitrate >= episode.adopted_rate * 0.8 &&
-      episode.non_probe_received >= exercised_bytes;
-  LOG_DEBUG("Relay probe observation: first_id={} last_id={} outcome={} "
-            "adopted_bps={} target_bps={} failures={}", episode.first_id,
-            episode.last_id, healthy ? "healthy" : "insufficient_evidence",
-            episode.adopted_rate.bps(), bitrate.bps(), probe_failure_count_);
-  if (healthy && IsRecoveringProbeRisk()) {
-    if (probe_failure_count_ > 0) --probe_failure_count_;
-    // A low-rate recovery validates only that step. Do not reopen exponential
-    // probing until sustained ordinary traffic reaches the failed range.
-    const bool risk_exercised =
-        std::min(bitrate, episode.adopted_rate) >= recovery_risk_bitrate_ &&
-        episode.non_probe_received >= recovery_risk_bitrate_ *
-            TimeDelta::Millis(relay_config_.post_probe_observation_ms) * 0.5;
-    if (risk_exercised) {
-      LOG_DEBUG("Relay probe recovery complete: risk_bps={} validated_bps={}",
-                recovery_risk_bitrate_.bps(),
-                std::min(bitrate, episode.adopted_rate).bps());
-      recovery_risk_bitrate_ = DataRate::Zero();
-      probe_failure_count_ = 0;
-      failed_probe_ceiling_ = DataRate::PlusInfinity();
-      failed_probe_ceiling_expires_ = Timestamp::MinusInfinity();
-    } else {
-      failed_probe_ceiling_ = std::max(failed_probe_ceiling_,
-          bitrate * relay_config_.recovery_probe_scale);
+    if (bitrate > min_bitrate_to_probe_further_ &&
+        bitrate <= network_state_estimate_probe_further_limit) {
+      LOG_WARN("InitiateProbing SetEstimatedBitrate");
+      return InitiateProbing(
+          at_time, {config_.further_exponential_probe_scale * bitrate}, true);
     }
   }
-  probe_episode_.reset();
-}
-
-std::vector<ProbeClusterConfig> ProbeController::RecoverProbing(
-    Timestamp at_time) {
-  if (!IsRecoveringProbeRisk() ||
-      at_time < failed_probe_ceiling_expires_ ||
-      at_time < next_recovery_probe_time_ ||
-      at_time - last_feedback_time_ > TimeDelta::Seconds(1)) return {};
-  return InitiateProbing(at_time,
-      {estimated_bitrate_ * relay_config_.recovery_probe_scale}, false);
-}
-
-const char* ProbeController::ProbeResultBlockReason(
-    Timestamp at_time, bool require_settled) const {
-  if (at_time - time_last_probing_initiated_ > ProbeResultWaitTime())
-    return "result_expired";
-  if (last_probe_result_id_ != next_probe_cluster_id_ - 1)
-    return "waiting_valid_probe";
-  if (relay_path_ && relay_config_.probe_settle_ms > 0) {
-    if (bandwidth_limited_cause_ ==
-        BandwidthLimitedCause::kRttBasedBackOffHighRtt)
-      return "bandwidth_limited";
-    // The upstream 80% threshold may publish an early useful estimate. It
-    // must not immediately authorize another relay rate increase while the
-    // tail of this cluster and the associated loss feedback are outstanding.
-    if (last_probe_received_fraction_ < 0.95) return "incomplete_feedback";
-    const auto settle = ContinuationObservationTime();
-    if (require_settled && at_time < time_last_probing_initiated_ + settle)
-      return "settling";
-    // A report from the beginning of the observation window does not prove
-    // that the path remained healthy through its end.
-    const auto observation = require_settled ? settle : TimeDelta::Zero();
-    if (last_feedback_time_ < time_last_probing_initiated_ + observation ||
-        at_time - last_feedback_time_ > TimeDelta::Seconds(1))
-      return "fresh_feedback_needed";
-    if (HasSignificantSettledLoss(at_time)) return "settled_loss";
-  }
-  return nullptr;
-}
-
-bool ProbeController::IsProbeResultReady(int id, Timestamp at_time) const {
-  return network_available_ && !video_paused_ &&
-         (!require_video_ || video_started_) && IsProbeResultValid(id) &&
-         id == last_probe_result_id_ &&
-         ProbeResultBlockReason(at_time, false) == nullptr;
-}
-
-const char* ProbeController::ContinuationBlockReason(Timestamp at_time) const {
-  if (IsRecoveringProbeRisk())
-    return "recovery_single_step";
-  if (const char* reason = ProbeResultBlockReason(at_time, true)) return reason;
-  // A sparse desktop does not exercise the newly measured rate. Keep periodic
-  // ALR discovery, but do not turn one successful burst into a rapid chain.
-  if (relay_path_ && relay_config_.continuation_observation_ms > 0 &&
-      alr_start_time_)
-    return "application_limited";
-  // Adopting a completed measurement lets the current delay/loss estimators
-  // handle recovery. Sending more probe traffic still obeys their backoff.
-  if (relay_path_ &&
-      (bandwidth_limited_cause_ == BandwidthLimitedCause::kLossLimitedBwe ||
-       bandwidth_limited_cause_ ==
-           BandwidthLimitedCause::kDelayBasedLimitedDelayIncreased))
-    return "bandwidth_limited";
-  if (estimated_bitrate_ <= min_bitrate_to_probe_further_)
-    return "below_further_threshold";
-  return nullptr;
-}
-
-std::vector<ProbeClusterConfig> ProbeController::ContinueProbing(
-    Timestamp at_time) {
-  if (state_ != State::kWaitingForProbingResult ||
-      ContinuationBlockReason(at_time))
-    return {};
-  // Re-evaluate using the current estimate after settling, never the peak
-  // reported by an earlier partial cluster. This is a bounded relay policy,
-  // not a substitute for WebRTC's optional network-state capacity estimator.
-  return InitiateProbing(
-      at_time, {config_.further_exponential_probe_scale * estimated_bitrate_},
-      true);
+  return {};
 }
 
 void ProbeController::EnablePeriodicAlrProbing(bool enable) {
   enable_periodic_alr_probing_ = enable;
 }
 
-void ProbeController::SetMaxTotalAllocatedBitrate(DataRate bitrate) {
-  bitrate = std::max(bitrate, DataRate::Zero());
-  if (bitrate == max_total_allocated_bitrate_) return;
-  const bool raising = max_total_allocated_bitrate_ > DataRate::Zero() &&
-                       (bitrate.IsZero() || bitrate > max_total_allocated_bitrate_);
-  if (!raising) rate_before_allocation_limit_ = estimated_bitrate_;
-  probe_after_allocation_increase_ = raising;
-  max_total_allocated_bitrate_ = bitrate;
+void ProbeController::EnableRepeatedInitialProbing(bool enable) {
+  repeated_initial_probing_enabled_ = enable;
 }
 
-void ProbeController::SetAlrStartTime(std::optional<Timestamp> alr_start_time) {
-  alr_start_time_ = alr_start_time;
+void ProbeController::SetAlrStartTimeMs(
+    std::optional<int64_t> alr_start_time_ms) {
+  if (alr_start_time_ms) {
+    alr_start_time_ = Timestamp::Millis(*alr_start_time_ms);
+  } else {
+    alr_start_time_ = std::nullopt;
+  }
 }
-void ProbeController::SetAlrEndedTime(Timestamp alr_end_time) {
-  alr_end_time_ = alr_end_time;
+void ProbeController::SetAlrEndedTimeMs(int64_t alr_end_time_ms) {
+  alr_end_time_.emplace(Timestamp::Millis(alr_end_time_ms));
 }
 
 std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
@@ -424,17 +308,11 @@ std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
   //
   // If the probe session fails, the assumption is that this drop was a
   // real one from a competing flow or a network change.
-  if (bandwidth_limited_cause_ != BandwidthLimitedCause::kDelayBasedLimited &&
-      bandwidth_limited_cause_ !=
-          BandwidthLimitedCause::kLossLimitedBweIncreasing)
-    return {};
   bool in_alr = alr_start_time_.has_value();
   bool alr_ended_recently =
       (alr_end_time_.has_value() &&
        at_time - alr_end_time_.value() < kAlrEndedTimeout);
-  // Preserve the ALR context of the drop while waiting for the cooldown.
-  // Sending at the reduced target can end ALR before that cooldown expires.
-  if (in_alr || alr_ended_recently || last_drop_in_alr_) {
+  if (in_alr || alr_ended_recently) {
     if (state_ == State::kProbingComplete) {
       DataRate suggested_probe =
           kProbeFractionAfterDrop * bitrate_before_last_large_drop_;
@@ -444,62 +322,36 @@ std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
       TimeDelta time_since_probe = at_time - last_bwe_drop_probing_time_;
       if (min_expected_probe_result > estimated_bitrate_ &&
           time_since_drop < kBitrateDropTimeout &&
-          time_since_probe > kMinTimeBetweenAlrProbes &&
-          time_of_last_large_drop_ > last_bwe_drop_probing_time_) {
-        LOG_DEBUG("Detected big bandwidth drop, start probing.");
-        // Track how often we probe in response to bandwidth drop in ALR.
-        // A relay recovery probe may undershoot the current path capacity.
-        // Let a successful result continue through the same bounded, settled
-        // policy instead of making each transient drop a lower ceiling.
-        auto probes = InitiateProbing(
-            at_time, std::vector<DataRate>{suggested_probe},
-            relay_path_ && relay_config_.probe_settle_ms > 0);
-        if (!probes.empty()) last_bwe_drop_probing_time_ = at_time;
-        return probes;
+          time_since_probe > kMinTimeBetweenAlrProbes) {
+        LOG_INFO("Detected big bandwidth drop, start probing");
+        last_bwe_drop_probing_time_ = at_time;
+        LOG_WARN("InitiateProbing RequestProbe");
+        return InitiateProbing(at_time, {suggested_probe}, false);
       }
     }
   }
   return std::vector<ProbeClusterConfig>();
 }
 
+void ProbeController::SetNetworkStateEstimate(
+    webrtc::NetworkStateEstimate estimate) {
+  network_estimate_ = estimate;
+}
+
 void ProbeController::Reset(Timestamp at_time) {
-  rate_before_allocation_limit_ = DataRate::Zero();
-  probe_after_allocation_increase_ = false;
-  min_valid_probe_id_ = next_probe_cluster_id_;
-  current_probe_start_id_ = next_probe_cluster_id_;
-  last_probe_result_id_ = -1;
-  last_probe_received_fraction_ = 0;
-  initial_retry_deadline_ = Timestamp::MinusInfinity();
-  initial_probe_rate_ = DataRate::Zero();
-  initial_retry_count_ = 0;
-  last_feedback_time_ = Timestamp::MinusInfinity();
-  feedback_rtt_ = TimeDelta::Millis(100);
-  settled_packets_ = settled_lost_ = 0;
-  last_probe_target_ = DataRate::Zero();
-  last_adopted_probe_id_ = -1;
-  last_failed_probe_id_ = -1;
-  last_timed_out_probe_id_ = -1;
-  failed_probe_ceiling_ = DataRate::PlusInfinity();
-  failed_probe_ceiling_expires_ = Timestamp::MinusInfinity();
-  probe_episode_.reset();
-  probe_failure_count_ = 0;
-  recovery_risk_bitrate_ = DataRate::Zero();
-  next_recovery_probe_time_ = Timestamp::MinusInfinity();
-  video_started_ = false;
-  alr_start_time_.reset();
   bandwidth_limited_cause_ = BandwidthLimitedCause::kDelayBasedLimited;
   state_ = State::kInit;
   min_bitrate_to_probe_further_ = DataRate::PlusInfinity();
   time_last_probing_initiated_ = Timestamp::Zero();
   estimated_bitrate_ = DataRate::Zero();
+  network_estimate_ = std::nullopt;
   start_bitrate_ = DataRate::Zero();
   max_bitrate_ = kDefaultMaxProbingBitrate;
   Timestamp now = at_time;
-  last_bwe_drop_probing_time_ = Timestamp::MinusInfinity();
+  last_bwe_drop_probing_time_ = now;
   alr_end_time_.reset();
   time_of_last_large_drop_ = now;
   bitrate_before_last_large_drop_ = DataRate::Zero();
-  last_drop_in_alr_ = false;
 }
 
 bool ProbeController::TimeForAlrProbe(Timestamp at_time) const {
@@ -512,81 +364,72 @@ bool ProbeController::TimeForAlrProbe(Timestamp at_time) const {
   return false;
 }
 
-std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time) {
-  if (!network_available_ || (require_video_ && !video_started_) ||
-      video_paused_)
-    return {};
-  if (state_ == State::kInit && !start_bitrate_.IsZero())
-    return InitiateExponentialProbing(at_time);
-  auto continuation = ContinueProbing(at_time);
-  if (!continuation.empty()) return continuation;
-  if (at_time - time_last_probing_initiated_ > ProbeResultWaitTime()) {
-    const int probe_id = next_probe_cluster_id_ - 1;
-    if (probe_id != last_timed_out_probe_id_) {
-      // Hitting an allocation/failure ceiling disables continuation, not the
-      // measurement itself. Account for its timeout even in kProbingComplete.
-      // Evaluate once so a later unrelated loss cannot taint an old probe.
-      last_timed_out_probe_id_ = probe_id;
-      if (HasSignificantSettledLoss(at_time))
-        RememberCongestedProbe(at_time);
+bool ProbeController::TimeForNetworkStateProbe(Timestamp at_time) const {
+  if (!network_estimate_ ||
+      network_estimate_->link_capacity_upper.IsInfinite()) {
+    return false;
+  }
+
+  bool probe_due_to_low_estimate =
+      bandwidth_limited_cause_ == BandwidthLimitedCause::kDelayBasedLimited &&
+      estimated_bitrate_ <
+          config_.probe_if_estimate_lower_than_network_state_estimate_ratio *
+              network_estimate_->link_capacity_upper;
+  if (probe_due_to_low_estimate &&
+      config_.estimate_lower_than_network_state_estimate_probing_interval
+          .IsFinite()) {
+    Timestamp next_probe_time =
+        time_last_probing_initiated_ +
+        config_.estimate_lower_than_network_state_estimate_probing_interval;
+    return at_time >= next_probe_time;
+  }
+
+  bool periodic_probe =
+      estimated_bitrate_ < network_estimate_->link_capacity_upper;
+  if (periodic_probe &&
+      config_.network_state_estimate_probing_interval.IsFinite()) {
+    Timestamp next_probe_time = time_last_probing_initiated_ +
+                                config_.network_state_estimate_probing_interval;
+    return at_time >= next_probe_time;
+  }
+
+  return false;
+}
+
+bool ProbeController::TimeForNextRepeatedInitialProbe(Timestamp at_time) const {
+  if (state_ != State::kWaitingForProbingResult &&
+      last_allowed_repeated_initial_probe_ > at_time) {
+    Timestamp next_probe_time =
+        time_last_probing_initiated_ + kMaxWaitingTimeForProbingResult;
+    if (at_time >= next_probe_time) {
+      return true;
     }
+  }
+  return false;
+}
+
+std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time) {
+  if (at_time - time_last_probing_initiated_ >
+      kMaxWaitingTimeForProbingResult) {
     if (state_ == State::kWaitingForProbingResult) {
-      LOG_DEBUG("kWaitingForProbingResult: timeout");
+      LOG_INFO("kWaitingForProbingResult: timeout");
       UpdateState(State::kProbingComplete);
     }
   }
+
   if (estimated_bitrate_.IsZero() || state_ != State::kProbingComplete) {
     return {};
   }
-  if (probe_after_allocation_increase_ &&
-      at_time - last_feedback_time_ <= TimeDelta::Seconds(1) &&
-      at_time - time_last_probing_initiated_ >= ProbeResultWaitTime()) {
-    probe_after_allocation_increase_ = false;
-    // Removing an application cap makes a previously usable rate worth
-    // measuring again. It is not an estimate: normal loss, RTT and relay
-    // backoff constraints still govern the probe and its adoption.
-    const DataRate target = std::min(rate_before_allocation_limit_,
-                                     start_bitrate_ * config_.first_exponential_probe_scale);
-    if (target > estimated_bitrate_ && !IsRecoveringProbeRisk() &&
-        bandwidth_limited_cause_ != BandwidthLimitedCause::kRttBasedBackOffHighRtt &&
-        bandwidth_limited_cause_ != BandwidthLimitedCause::kDelayBasedLimitedDelayIncreased &&
-        bandwidth_limited_cause_ != BandwidthLimitedCause::kLossLimitedBwe) {
-      auto probe = InitiateProbing(at_time, {target}, true);
-      if (!probe.empty()) return probe;
-    }
-  }
-  if (at_time < initial_retry_deadline_ &&
-      initial_retry_count_ < relay_config_.initial_retry_limit &&
-      at_time - time_last_probing_initiated_ >=
-          ProbeResultWaitTime() &&
-      at_time - last_feedback_time_ <= TimeDelta::Seconds(1)) {
-    // Unlike unrestricted repeated initial probing, retry only while no
-    // startup cluster has yielded an adopted result, at no higher than the first
-    // attempted rate. ALR is not required for this finite recovery window.
-    auto retry = InitiateProbing(
-        at_time,
-        {std::min(initial_probe_rate_,
-                  estimated_bitrate_ * config_.first_exponential_probe_scale)},
-        true);
-    if (!retry.empty()) {
-      ++initial_retry_count_;
-      LOG_DEBUG("Retry invalid startup probe: attempt={} target_bitrate_bps={}",
-                initial_retry_count_, retry.back().target_data_rate.bps());
-      return retry;
-    }
-  }
-  auto recovery = RecoverProbing(at_time);
-  if (!recovery.empty()) return recovery;
-  if (TimeForAlrProbe(at_time)) {
+  if (TimeForNextRepeatedInitialProbe(at_time)) {
     return InitiateProbing(
-        at_time,
-        std::vector<DataRate>{estimated_bitrate_ * config_.alr_probe_scale},
+        at_time, {estimated_bitrate_ * config_.first_exponential_probe_scale},
         true);
   }
-  // A normal-state transition can arrive just before the cooldown expires.
-  // Keep that one recovery opportunity within GCC's original five-second
-  // drop window; a successfully scheduled request consumes it even if it fails.
-  return RequestProbe(at_time);
+  if (TimeForAlrProbe(at_time) || TimeForNetworkStateProbe(at_time)) {
+    return InitiateProbing(
+        at_time, {estimated_bitrate_ * config_.alr_probe_scale}, true);
+  }
+  return std::vector<ProbeClusterConfig>();
 }
 
 ProbeClusterConfig ProbeController::CreateProbeClusterConfig(Timestamp at_time,
@@ -594,53 +437,63 @@ ProbeClusterConfig ProbeController::CreateProbeClusterConfig(Timestamp at_time,
   ProbeClusterConfig config;
   config.at_time = at_time;
   config.target_data_rate = bitrate;
-  config.target_duration = config_.min_probe_duration;
-  config.min_probe_delta = config_.min_probe_delta;
+  if (network_estimate_ &&
+      config_.network_state_estimate_probing_interval.IsFinite() &&
+      network_estimate_->link_capacity_upper.IsFinite() &&
+      network_estimate_->link_capacity_upper >= bitrate) {
+    config.target_duration = config_.network_state_probe_duration;
+    config.min_probe_delta = config_.network_state_min_probe_delta;
+  } else if (at_time < last_allowed_repeated_initial_probe_) {
+    config.target_duration = config_.initial_probe_duration;
+    config.min_probe_delta = config_.initial_min_probe_delta;
+  } else {
+    config.target_duration = config_.min_probe_duration;
+    config.min_probe_delta = config_.min_probe_delta;
+  }
   config.target_probe_count = config_.min_probe_packets_sent;
   config.id = next_probe_cluster_id_;
   next_probe_cluster_id_++;
-  LOG_DEBUG("Probe cluster created: id={} target_bitrate_bps={} duration_ms={}",
-            config.id, bitrate.bps(), config.target_duration.ms());
   return config;
 }
 
 std::vector<ProbeClusterConfig> ProbeController::InitiateProbing(
-    Timestamp now, const std::vector<DataRate>& bitrates_to_probe,
+    Timestamp now, std::vector<DataRate> bitrates_to_probe,
     bool probe_further) {
-  if (!network_available_ || (require_video_ && !video_started_) ||
-      video_paused_)
-    return {};
-  if (HasSignificantSettledLoss(now)) return {};
-  const bool recovering = IsRecoveringProbeRisk();
-  // Keep the final recovery interval even after its observation clears risk.
-  // RequestProbe, ALR and allocation-triggered probes must not bypass it.
-  if (HasProbeRiskPolicy() &&
-      (now < failed_probe_ceiling_expires_ ||
-       now < next_recovery_probe_time_)) return {};
-  if (recovering && now - last_feedback_time_ > TimeDelta::Seconds(1))
-    return {};
-  // A remembered burst bound is not permanent capacity. Sparse probes can
-  // test one small step above it without claiming sustained media evidence.
-  const auto recovery_ceiling = recovering
-      ? std::max(failed_probe_ceiling_,
-                 estimated_bitrate_ * relay_config_.recovery_probe_scale)
-      : failed_probe_ceiling_;
-  DataRate max_probe_bitrate = max_bitrate_;
-  if (max_total_allocated_bitrate_ > DataRate::Zero())
-    max_probe_bitrate = std::min(max_probe_bitrate, max_total_allocated_bitrate_);
-  if (relay_path_ && (now < failed_probe_ceiling_expires_ || recovering))
-    max_probe_bitrate = std::min(
-        max_probe_bitrate, std::max(estimated_bitrate_, recovery_ceiling));
-  if (recovering) {
-    // Expiration grants one modest experiment, not another exponential chain.
-    max_probe_bitrate = std::min(max_probe_bitrate,
-        estimated_bitrate_ * relay_config_.recovery_probe_scale);
-    probe_further = false;
+  if (config_.skip_if_estimate_larger_than_fraction_of_max > 0) {
+    DataRate network_estimate = network_estimate_
+                                    ? network_estimate_->link_capacity_upper
+                                    : DataRate::PlusInfinity();
+    DataRate max_probe_rate =
+        max_total_allocated_bitrate_.IsZero()
+            ? max_bitrate_
+            : std::min(config_.skip_probe_max_allocated_scale *
+                           max_total_allocated_bitrate_,
+                       max_bitrate_);
+    if (std::min(network_estimate, estimated_bitrate_) >
+        config_.skip_if_estimate_larger_than_fraction_of_max * max_probe_rate) {
+      UpdateState(State::kProbingComplete);
+      return {};
+    }
   }
+
+  DataRate max_probe_bitrate = max_bitrate_;
+  if (max_total_allocated_bitrate_ > DataRate::Zero()) {
+    // If a max allocated bitrate has been configured, allow probing up to 2x
+    // that rate. This allows some overhead to account for bursty streams,
+    // which otherwise would have to ramp up when the overshoot is already in
+    // progress.
+    // It also avoids minor quality reduction caused by probes often being
+    // received at slightly less than the target probe bitrate.
+    max_probe_bitrate =
+        std::min(max_probe_bitrate, max_total_allocated_bitrate_ * 2);
+  }
+
   switch (bandwidth_limited_cause_) {
     case BandwidthLimitedCause::kRttBasedBackOffHighRtt:
     case BandwidthLimitedCause::kDelayBasedLimitedDelayIncreased:
     case BandwidthLimitedCause::kLossLimitedBwe:
+      LOG_INFO("Not sending probe in bandwidth limited state {}",
+               static_cast<int>(bandwidth_limited_cause_));
       return {};
     case BandwidthLimitedCause::kLossLimitedBweIncreasing:
       max_probe_bitrate =
@@ -653,37 +506,26 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateProbing(
       break;
   }
 
-  if (HasProbeRiskPolicy() &&
-      (!probe_episode_ || probe_episode_->failed ||
-       state_ != State::kWaitingForProbingResult ||
-       now - time_last_probing_initiated_ > ProbeResultWaitTime())) {
-    probe_episode_ = ProbeEpisode{};
-    probe_episode_->first_id = next_probe_cluster_id_;
+  if (config_.network_state_estimate_probing_interval.IsFinite() &&
+      network_estimate_ && network_estimate_->link_capacity_upper.IsFinite()) {
+    if (network_estimate_->link_capacity_upper.IsZero()) {
+      return {};
+    }
+    max_probe_bitrate = std::min(
+        {max_probe_bitrate,
+         std::max(estimated_bitrate_, network_estimate_->link_capacity_upper *
+                                          config_.network_state_probe_scale)});
   }
-  current_probe_start_id_ = next_probe_cluster_id_;
-  last_probe_received_fraction_ = 0;
+
   std::vector<ProbeClusterConfig> pending_probes;
   for (DataRate bitrate : bitrates_to_probe) {
-    assert(!bitrate.IsZero());
     if (bitrate >= max_probe_bitrate) {
       bitrate = max_probe_bitrate;
       probe_further = false;
     }
     pending_probes.push_back(CreateProbeClusterConfig(now, bitrate));
-    // Every entry point, including startup and allocation changes, obeys the
-    // same recovery budget even if it supplied more than one cluster.
-    if (recovering) break;
   }
   time_last_probing_initiated_ = now;
-  last_probe_target_ = pending_probes.back().target_data_rate;
-  if (recovering) failed_probe_ceiling_ = recovery_ceiling;
-  if (probe_episode_) {
-    probe_episode_->last_id = pending_probes.back().id;
-    probe_episode_->highest_target = std::max(probe_episode_->highest_target,
-                                              last_probe_target_);
-  }
-  if (recovering) next_recovery_probe_time_ = now +
-      TimeDelta::Millis(relay_config_.recovery_probe_interval_ms);
   if (probe_further) {
     UpdateState(State::kWaitingForProbingResult);
     // Dont expect probe results to be larger than a fraction of the actual
@@ -694,133 +536,6 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateProbing(
     UpdateState(State::kProbingComplete);
   }
   return pending_probes;
-}
-
-void ProbeController::SetRelayPath(bool relay_path) {
-  relay_path_ = relay_path;
-  config_ = ProbeControllerConfig();
-  if (relay_path) {
-    config_.first_exponential_probe_scale = relay_config_.first_probe_scale;
-    config_.second_exponential_probe_scale = relay_config_.second_probe_scale;
-    config_.alr_probe_scale = relay_config_.alr_probe_scale;
-    config_.further_exponential_probe_scale = relay_config_.further_probe_scale;
-    // Use the same policy for startup, ALR and recovery. A late recovery
-    // probe must not silently revert to short, burst-sensitive sampling.
-    config_.min_probe_duration = TimeDelta::Millis(relay_config_.probe_duration_ms);
-    config_.min_probe_delta = TimeDelta::Millis(relay_config_.probe_delta_ms);
-  }
-}
-
-void ProbeController::OnVideoPacketSent() { video_started_ = true; }
-
-void ProbeController::OnVideoSendPaused(bool paused) {
-  if (video_paused_ == paused) return;
-  video_paused_ = paused;
-  probe_episode_.reset();
-  video_started_ = false;
-  min_valid_probe_id_ = next_probe_cluster_id_;
-  initial_retry_deadline_ = Timestamp::MinusInfinity();
-  start_bitrate_ = estimated_bitrate_;
-  UpdateState(State::kInit);
-}
-
-void ProbeController::OnProbeResult(int id, double received_fraction) {
-  if (!IsProbeResultValid(id) || id < current_probe_start_id_ ||
-      id < last_probe_result_id_)
-    return;
-  if (id > last_probe_result_id_) last_probe_received_fraction_ = 0;
-  last_probe_result_id_ = id;
-  last_probe_received_fraction_ =
-      std::max(last_probe_received_fraction_, received_fraction);
-  // A partial estimate may never pass the relay's coverage/loss checks. Keep
-  // the bounded startup retries until congestion control actually adopts it.
-  if (!relay_path_ || relay_config_.probe_settle_ms <= 0)
-    initial_retry_deadline_ = Timestamp::MinusInfinity();
-}
-
-void ProbeController::OnProbeResultAdopted(int id, Timestamp at_time,
-                                          DataRate bitrate) {
-  if (IsProbeResultReady(id, at_time)) {
-    const bool new_adoption = last_adopted_probe_id_ != id;
-    last_adopted_probe_id_ = id;
-    if (probe_episode_ && !probe_episode_->failed &&
-        id >= probe_episode_->first_id && id <= probe_episode_->last_id) {
-      if (new_adoption) {
-        probe_episode_->adopted_at = at_time;
-        probe_episode_->last_feedback = at_time;
-        probe_episode_->overuse_since = Timestamp::MinusInfinity();
-        probe_episode_->non_probe_received = DataSize::Zero();
-      }
-      // Revisions of one completed cluster must not extend its deadline or
-      // erase the ordinary-traffic evidence already observed after adoption.
-      probe_episode_->adopted_rate = std::max(probe_episode_->adopted_rate,
-          bitrate > DataRate::Zero() ? bitrate : estimated_bitrate_);
-    }
-    initial_retry_deadline_ = Timestamp::MinusInfinity();
-  }
-}
-
-void ProbeController::OnProbeSent(int id, Timestamp at_time) {
-  if (IsProbeResultValid(id) && id >= current_probe_start_id_) {
-    time_last_probing_initiated_ =
-        std::max(time_last_probing_initiated_, at_time);
-  }
-}
-
-void ProbeController::OnProbeResultRejected(int id) {
-  // A later revision can invalidate an earlier partial estimate while the
-  // relay controller is waiting for its loss/feedback window to settle.
-  if (id == last_probe_result_id_ && id == next_probe_cluster_id_ - 1) {
-    last_probe_result_id_ = -1;
-    last_probe_received_fraction_ = 0;
-  }
-}
-
-void ProbeController::OnProbeAborted(int id) {
-  if (!IsProbeResultValid(id) || id < current_probe_start_id_) return;
-  min_valid_probe_id_ = id + 1;
-  probe_episode_.reset();
-  initial_retry_deadline_ = Timestamp::MinusInfinity();
-  if (id == next_probe_cluster_id_ - 1) UpdateState(State::kProbingComplete);
-}
-
-bool ProbeController::IsProbeResultValid(int id) const {
-  return id >= min_valid_probe_id_ && id < next_probe_cluster_id_;
-}
-
-void ProbeController::OnTransportFeedback(Timestamp at_time, TimeDelta rtt) {
-  last_feedback_time_ = at_time;
-  if (rtt.IsFinite() && rtt > TimeDelta::Zero())
-    feedback_rtt_ = std::min(rtt, TimeDelta::Seconds(1));
-}
-
-void ProbeController::SetTransportLossSample(int settled_packets,
-                                             int settled_lost) {
-  settled_packets_ = settled_packets;
-  settled_lost_ = settled_lost;
-}
-
-void ProbeController::LogState(Timestamp at_time) const {
-  const char* reason = ContinuationBlockReason(at_time);
-  LOG_DEBUG("Probe state: state={} latest_id={} result_id={} received_fraction={} "
-            "continuation={} startup_retries={} startup_window_ms={} "
-            "allocation_limit_bps={} failure_ceiling_bps={} failure_hold_ms={} "
-            "probe_failures={} recovery_wait_ms={} recovery_risk_bps={}",
-            static_cast<int>(state_), next_probe_cluster_id_ - 1,
-            last_probe_result_id_, last_probe_received_fraction_,
-            reason ? reason : "ready", initial_retry_count_,
-            initial_retry_deadline_.IsFinite()
-                ? std::max<int64_t>(0, (initial_retry_deadline_ - at_time).ms())
-                : 0,
-            max_total_allocated_bitrate_.bps(),
-            failed_probe_ceiling_.IsFinite() &&
-                    (at_time < failed_probe_ceiling_expires_ || IsRecoveringProbeRisk())
-                ? failed_probe_ceiling_.bps() : 0,
-            at_time < failed_probe_ceiling_expires_
-                ? (failed_probe_ceiling_expires_ - at_time).ms() : 0,
-            probe_failure_count_, at_time < next_recovery_probe_time_
-                ? (next_recovery_probe_time_ - at_time).ms() : 0,
-            recovery_risk_bitrate_.bps());
 }
 
 }  // namespace webrtc

@@ -1,14 +1,14 @@
 /*
  * @Author: DI JUNKUN
  * @Date: 2025-06-06
- * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
+ * Copyright (c) 2025 by DI JUNKUN, All Rights Reserved.
  */
 
 #ifndef _SVT_AV1_ENCODER_H_
 #define _SVT_AV1_ENCODER_H_
 
 #include <functional>
-#include <memory>
+#include <vector>
 
 #include "svt-av1/EbSvtAv1.h"
 #include "svt-av1/EbSvtAv1Enc.h"
@@ -23,11 +23,6 @@ class SvtAv1Encoder : public MediaCodec {
   ~SvtAv1Encoder();
 
   int Init(const MediaCodecConfig& config) override;
-  static VideoResolutionLimits ResolutionLimits() {
-    // Keep dimensions within AV1 Level 5.2 limits even at higher frame rates.
-    return {8192, 4352};
-  }
-  VideoResolutionLimits GetEncoderResolutionLimits() const override { return ResolutionLimits(); }
   int Encode(const RawFrame& raw_frame,
              std::function<int(const EncodedFrame& encoded_frame)>
                  on_encoded_image) override;
@@ -45,19 +40,15 @@ class SvtAv1Encoder : public MediaCodec {
  private:
   std::shared_ptr<SystemClock> clock_ = nullptr;
   EbComponentType* svt_av1_encoder_ = nullptr;
+  EbSvtAv1EncConfiguration enc_config_ = {};
+  EbBufferHeaderType* stream_header_buffer_ = nullptr;
   uint32_t frame_width_ = 1280;
   uint32_t frame_height_ = 720;
   int key_frame_interval_ = 3000;
-  int target_bitrate_ = MINIRTC_AVERAGE_BITRATE;
-  int applied_bitrate_ = 0;
-  int64_t last_key_frame_ms_ = 0;
-  int max_bitrate_ = kDefaultMaxEncoderBitrateBps;
-  int max_payload_size_ = 1150;
+  int target_bitrate_ = 1000;
+  int max_bitrate_ = 2500000;
+  int max_payload_size_ = 1400;
   int max_fps_ = 60;
-  Av1EncoderLevel level_;
-  MiniRtcVideoContentType video_content_type_ = MiniRtcVideoContentType::ScreenContent;
-  MiniRtcVideoDegradationPreference video_degradation_preference_ =
-      MiniRtcVideoDegradationPreference::MaintainFrameRate;
   bool force_idr_ = false;
   unsigned int seq_ = 0;
 
@@ -65,7 +56,7 @@ class SvtAv1Encoder : public MediaCodec {
   FILE* file_nv12_ = nullptr;
   std::string av1_file_name_;
   std::string nv12_file_name_;
-  std::unique_ptr<uint8_t[]> yuv420p_frame_;
+  unsigned char* yuv420p_frame_ = nullptr;
   size_t yuv420p_frame_capacity_ = 0;
 };
 }  // namespace minirtc

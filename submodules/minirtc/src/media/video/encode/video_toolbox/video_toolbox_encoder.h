@@ -1,7 +1,7 @@
 /*
  * @Author: DI JUNKUN
  * @Date: 2025-05-20
- * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
+ * Copyright (c) 2025 by DI JUNKUN, All Rights Reserved.
  */
 
 #ifndef _VIDEO_TOOLBOX_ENCODER_H_
@@ -21,17 +21,10 @@ namespace minirtc {
 
 class VideoToolboxEncoder : public MediaCodec {
  public:
-  explicit VideoToolboxEncoder(std::shared_ptr<SystemClock> clock,
-                               VideoCodecType codec = VideoCodecType::H264);
+  explicit VideoToolboxEncoder(std::shared_ptr<SystemClock> clock);
   virtual ~VideoToolboxEncoder();
 
-#if TARGET_OS_OSX
-  static bool IsHardwareHevcSupported();
-  bool TryScaleNativeFrame(RawFrame& frame, uint32_t width, uint32_t height) override;
-#endif
-
   int Init(const MediaCodecConfig& config) override;
-  std::pair<int, int> PrepareEncodeResolution(int width, int height) override;
 
   int Encode(const RawFrame& raw_frame,
              std::function<int(const EncodedFrame&)> on_encoded_image) override;
@@ -39,18 +32,6 @@ class VideoToolboxEncoder : public MediaCodec {
   int ForceIdr() override;
 
   int SetTargetBitrate(int bitrate) override;
-
-  int SetTargetFrameRate(int frame_rate) override;
-
-  bool SupportsDynamicEncodingSpeedPriority() const override;
-
-  bool SupportsNativeFrameInput(
-      MiniRtcNativeVideoFrameType frame_type) const override {
-    return frame_type == MiniRtcNativeVideoFrameCVPixelBuffer;
-  }
-
-  int SetPrioritizeEncodingSpeedOverQuality(
-      bool prioritize_speed) override;
 
   int GetResolution(int* width, int* height) const override;
 
@@ -70,10 +51,11 @@ class VideoToolboxEncoder : public MediaCodec {
   int frame_width_ = 2880;
   int frame_height_ = 1800;
   int max_fps_ = 60;
-  int target_bitrate_ = MINIRTC_AVERAGE_BITRATE;
+  int target_bitrate_ = 10000000;
   int key_frame_interval_ = 3000;
 
   bool force_idr_ = false;
+  int64_t frame_count_ = 0;
   unsigned int seq_ = 0;
 
  private:

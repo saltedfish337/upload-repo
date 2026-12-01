@@ -248,25 +248,10 @@ int NvDecoder::HandleVideoSequence(CUVIDEOFORMAT *pVideoFormat) {
     return nDecodeSurface;
   }
 
-  if (m_hDecoder) {
-    const bool isH264OrHevc = pVideoFormat->codec == cudaVideoCodec_H264 ||
-                              pVideoFormat->codec == cudaVideoCodec_HEVC;
-    if (!isH264OrHevc || (pVideoFormat->coded_width <= m_nMaxWidth &&
-                          pVideoFormat->coded_height <= m_nMaxHeight))
-      return ReconfigureDecoder(pVideoFormat);
-
-    // The sequence fits this GPU but exceeds the session's allocation.
-    // Keep the parser on this keyframe and retire the old output pool;
-    // retained native frames are freed by UnlockFrame on their last release.
-    setReconfigParams(nullptr, nullptr);
-    m_bReconfigExternal = false;
-    CUDA_DRVAPI_CALL(cuCtxPushCurrent_ld(m_cuContext));
-    const CUresult destroyResult = cuvidDestroyDecoder_ld(m_hDecoder);
-    CUDA_DRVAPI_CALL(cuCtxPopCurrent_ld(nullptr));
-    NVDEC_API_CALL(destroyResult);
-    m_hDecoder = nullptr;
-    m_nMaxWidth = pVideoFormat->coded_width;
-    m_nMaxHeight = pVideoFormat->coded_height;
+  if (m_nWidth && m_nLumaHeight && m_nChromaHeight) {
+    // cuvidCreateDecoder() has been called before, and now there's possible
+    // config change
+    return ReconfigureDecoder(pVideoFormat);
   }
 
   // eCodec has been set in the constructor (for parser). Here it's set again
@@ -401,10 +386,8 @@ int NvDecoder::HandleVideoSequence(CUVIDEOFORMAT *pVideoFormat) {
   m_videoInfo << std::endl;
 
   CUDA_DRVAPI_CALL(cuCtxPushCurrent_ld(m_cuContext));
-  const CUresult createResult =
-      cuvidCreateDecoder_ld(&m_hDecoder, &videoDecodeCreateInfo);
+  NVDEC_API_CALL(cuvidCreateDecoder_ld(&m_hDecoder, &videoDecodeCreateInfo));
   CUDA_DRVAPI_CALL(cuCtxPopCurrent_ld(NULL));
-  NVDEC_API_CALL(createResult);
   STOP_TIMER("Session Initialization Time: ");
   NvDecoder::addDecoderSessionOverHead(getDecoderSessionID(), elapsedTime);
   return nDecodeSurface;
@@ -480,15 +463,6 @@ int NvDecoder::ReconfigureDecoder(CUVIDEOFORMAT *pVideoFormat) {
   reconfigParams.display_area.right = m_displayRect.r;
   reconfigParams.ulTargetWidth = m_nSurfaceWidth;
   reconfigParams.ulTargetHeight = m_nSurfaceHeight;
-
-  // A sequence-level resolution change must refresh the decoder's output
-  // dimensions as well. Otherwise NVDEC keeps scaling/copying into the old
-  // output surface and GetWidth()/GetHeight() continue to report the previous
-  // resolution. This is especially visible for non-macroblock-aligned display
-  // heights, where the coded padding becomes a black strip after scaling.
-  if (bDecodeResChange) {
-    setReconfigParams(&m_cropRect, &m_resizeDim);
-  }
 
   // If external reconfigure is called along with resolution change even if post
   // processing params is not changed, do full reconfigure params update
@@ -566,17 +540,7 @@ int NvDecoder::setReconfigParams(const Rect *pCropRect, const Dim *pResizeDim) {
     }
   }
 
-  // A sequence callback can arrive after the parser has already queued a
-  // displayable frame from the previous sequence. Discard its counters before
-  // freeing the backing buffers so Decode() cannot return a stale pointer from
-  // GetFrame() after the reconfiguration completes.
-  std::lock_guard<std::mutex> lock(m_mtxVPFrame);
-  ++m_currentFrameGeneration;
-  m_nDecodedFrame = 0;
-  m_nDecodedFrameReturned = 0;
-  m_outputTiming.clear();
-
-  // Clear existing output buffers of different size.
+  // Clear existing output buffers of different size
   uint8_t *pFrame = NULL;
   while (!m_vpFrame.empty()) {
     pFrame = m_vpFrame.back();
@@ -586,9 +550,8 @@ int NvDecoder::setReconfigParams(const Rect *pCropRect, const Dim *pResizeDim) {
       CUDA_DRVAPI_CALL(cuMemFree_ld((CUdeviceptr)pFrame));
       CUDA_DRVAPI_CALL(cuCtxPopCurrent_ld(NULL));
     } else {
-      delete[] pFrame;
+      delete pFrame;
     }
-    m_frameGeneration.erase(pFrame);
   }
 
   return 1;
@@ -602,13 +565,7 @@ int NvDecoder::HandlePictureDecode(CUVIDPICPARAMS *pPicParams) {
     NVDEC_THROW_ERROR("Decoder not initialized.", CUDA_ERROR_NOT_INITIALIZED);
     return false;
   }
-  auto &surface = m_decodeSurfaces[pPicParams->CurrPicIdx];
-  surface.decodeOrder = m_nDecodePicCnt++;
-  // The parser identifies the same surface in decode and display callbacks.
-  // Keep the first field's timing when a picture arrives as two fields.
-  if (!pPicParams->field_pic_flag || !pPicParams->second_field) {
-    surface.input = m_currentInputTiming;
-  }
+  m_nPicNumInDecodeOrder[pPicParams->CurrPicIdx] = m_nDecodePicCnt++;
   CUDA_DRVAPI_CALL(cuCtxPushCurrent_ld(m_cuContext));
   NVDEC_API_CALL(cuvidDecodePicture_ld(m_hDecoder, pPicParams));
   if (m_bForce_zero_latency &&
@@ -650,7 +607,7 @@ int NvDecoder::HandlePictureDisplay(CUVIDPARSERDISPINFO *pDispInfo) {
       (DecodeStatus.decodeStatus == cuvidDecodeStatus_Error ||
        DecodeStatus.decodeStatus == cuvidDecodeStatus_Error_Concealed)) {
     printf("Decode Error occurred for picture %d\n",
-           m_decodeSurfaces[pDispInfo->picture_index].decodeOrder);
+           m_nPicNumInDecodeOrder[pDispInfo->picture_index]);
   }
 
   uint8_t *pDecodedFrame = nullptr;
@@ -673,12 +630,8 @@ int NvDecoder::HandlePictureDisplay(CUVIDPARSERDISPINFO *pDispInfo) {
         pFrame = new uint8_t[GetFrameSize()];
       }
       m_vpFrame.push_back(pFrame);
-      m_outputTiming.emplace_back();
-      m_frameGeneration[pFrame] = m_currentFrameGeneration;
     }
     pDecodedFrame = m_vpFrame[m_nDecodedFrame - 1];
-    m_outputTiming[m_nDecodedFrame - 1] = {
-        pDispInfo->timestamp, m_decodeSurfaces[pDispInfo->picture_index].input};
   }
 
   // Copy luma plane
@@ -714,6 +667,11 @@ int NvDecoder::HandlePictureDisplay(CUVIDPARSERDISPINFO *pDispInfo) {
   }
   CUDA_DRVAPI_CALL(cuStreamSynchronize_ld(m_cuvidStream));
   CUDA_DRVAPI_CALL(cuCtxPopCurrent_ld(NULL));
+
+  if ((int)m_vTimestamp.size() < m_nDecodedFrame) {
+    m_vTimestamp.resize(m_vpFrame.size());
+  }
+  m_vTimestamp[m_nDecodedFrame - 1] = pDispInfo->timestamp;
 
   NVDEC_API_CALL(cuvidUnmapVideoFrame_ld(m_hDecoder, dpSrcFrame));
   return 1;
@@ -771,7 +729,6 @@ NvDecoder::~NvDecoder() {
     } else {
       delete[] pFrame;
     }
-    m_frameGeneration.erase(pFrame);
   }
   cuCtxPopCurrent_ld(NULL);
 
@@ -783,7 +740,7 @@ NvDecoder::~NvDecoder() {
 }
 
 int NvDecoder::Decode(const uint8_t *pData, int nSize, int nFlags,
-                      int64_t nTimestamp, const FrameTiming *frameTiming) {
+                      int64_t nTimestamp) {
   m_nDecodedFrame = 0;
   m_nDecodedFrameReturned = 0;
   CUVIDSOURCEDATAPACKET packet = {0};
@@ -791,7 +748,6 @@ int NvDecoder::Decode(const uint8_t *pData, int nSize, int nFlags,
   packet.payload_size = nSize;
   packet.flags = nFlags | CUVID_PKT_TIMESTAMP;
   packet.timestamp = nTimestamp;
-  m_currentInputTiming = frameTiming ? *frameTiming : FrameTiming{};
   if (!pData || nSize == 0) {
     packet.flags |= CUVID_PKT_ENDOFSTREAM;
   }
@@ -801,32 +757,30 @@ int NvDecoder::Decode(const uint8_t *pData, int nSize, int nFlags,
   return m_nDecodedFrame;
 }
 
-uint8_t *NvDecoder::GetFrame(int64_t *pTimestamp, FrameTiming *frameTiming) {
+uint8_t *NvDecoder::GetFrame(int64_t *pTimestamp) {
   if (m_nDecodedFrame > 0) {
     std::lock_guard<std::mutex> lock(m_mtxVPFrame);
     m_nDecodedFrame--;
-    const auto &timing = m_outputTiming[m_nDecodedFrameReturned];
-    if (pTimestamp) *pTimestamp = timing.presentationTimestamp;
-    if (frameTiming) *frameTiming = timing.input;
+    if (pTimestamp) *pTimestamp = m_vTimestamp[m_nDecodedFrameReturned];
     return m_vpFrame[m_nDecodedFrameReturned++];
   }
 
   return NULL;
 }
 
-uint8_t *NvDecoder::GetLockedFrame(int64_t *pTimestamp,
-                                   FrameTiming *frameTiming) {
+uint8_t *NvDecoder::GetLockedFrame(int64_t *pTimestamp) {
   uint8_t *pFrame;
+  uint64_t timestamp;
   if (m_nDecodedFrame > 0) {
     std::lock_guard<std::mutex> lock(m_mtxVPFrame);
     m_nDecodedFrame--;
     pFrame = m_vpFrame[0];
     m_vpFrame.erase(m_vpFrame.begin(), m_vpFrame.begin() + 1);
 
-    const auto &timing = m_outputTiming.front();
-    if (pTimestamp) *pTimestamp = timing.presentationTimestamp;
-    if (frameTiming) *frameTiming = timing.input;
-    m_outputTiming.erase(m_outputTiming.begin());
+    timestamp = m_vTimestamp[0];
+    m_vTimestamp.erase(m_vTimestamp.begin(), m_vTimestamp.begin() + 1);
+
+    if (pTimestamp) *pTimestamp = timestamp;
 
     return pFrame;
   }
@@ -835,35 +789,11 @@ uint8_t *NvDecoder::GetLockedFrame(int64_t *pTimestamp,
 }
 
 void NvDecoder::UnlockFrame(uint8_t **pFrame) {
-  if (!pFrame || !*pFrame) {
-    return;
-  }
-
   std::lock_guard<std::mutex> lock(m_mtxVPFrame);
-  if (std::find(m_vpFrame.begin(), m_vpFrame.end(), *pFrame) !=
-      m_vpFrame.end()) {
-    return;
-  }
+  m_vpFrame.insert(m_vpFrame.end(), &pFrame[0], &pFrame[1]);
 
-  const auto generation = m_frameGeneration.find(*pFrame);
-  if (generation == m_frameGeneration.end() ||
-      generation->second != m_currentFrameGeneration) {
-    if (m_bUseDeviceFrame) {
-      CUDA_DRVAPI_CALL(cuCtxPushCurrent_ld(m_cuContext));
-      CUDA_DRVAPI_CALL(cuMemFree_ld(reinterpret_cast<CUdeviceptr>(*pFrame)));
-      CUDA_DRVAPI_CALL(cuCtxPopCurrent_ld(NULL));
-    } else {
-      delete[] *pFrame;
-    }
-    if (generation != m_frameGeneration.end()) {
-      m_frameGeneration.erase(generation);
-    }
-    *pFrame = nullptr;
-    return;
-  }
-
-  m_vpFrame.push_back(*pFrame);
-
-  m_outputTiming.emplace_back();
+  // add a dummy entry for timestamp
+  uint64_t timestamp[2] = {0};
+  m_vTimestamp.insert(m_vTimestamp.end(), &timestamp[0], &timestamp[1]);
 }
 }  // namespace minirtc

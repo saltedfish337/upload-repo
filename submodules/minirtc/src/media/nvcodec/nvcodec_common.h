@@ -1,7 +1,7 @@
 /*
  * @Author: DI JUNKUN
- * @Date: 2026-10-22
- * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
+ * @Date: 2024-09-10
+ * Copyright (c) 2024 by DI JUNKUN, All Rights Reserved.
  */
 
 #ifndef _NVCODEC_COMMON_H_
@@ -19,7 +19,6 @@
 #include "NvEncoderCuda.h"
 #include "log.h"
 #include "nvcodec_api.h"
-#include "minirtc.h"
 
 namespace minirtc {
 
@@ -27,9 +26,6 @@ class CudaInitializer {
  public:
   static bool Init() {
     static bool initialized = []() {
-      if (LoadCudaDriver() != 0) {
-        return false;
-      }
       CUresult res = cuInit_ld(0);
       if (res != CUDA_SUCCESS) {
         return false;
@@ -49,11 +45,7 @@ void ParseCommandLine(int argc, char *argv[], char *szInputFileName,
 
 bool CheckIsCudaEncodeSupported();
 
-bool CheckIsCudaEncodeSupported(MiniRtcVideoCodec codec);
-GUID NvEncoderGuid(MiniRtcVideoCodec codec);
-cudaVideoCodec CudaDecoderCodec(MiniRtcVideoCodec codec);
-
-bool CheckIsCudaDecodeSupported(cudaVideoCodec codec = cudaVideoCodec_H264);
+bool CheckIsCudaDecodeSupported();
 
 }  // namespace minirtc
 #endif

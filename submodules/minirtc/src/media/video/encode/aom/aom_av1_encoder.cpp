@@ -85,35 +85,23 @@ int AomAv1Encoder::GetCpuSpeed(int width, int height) {
 
 int AomAv1Encoder::ResetEncodeResolution(unsigned int width,
                                          unsigned int height) {
-  const auto size = PrepareEncodeResolution(width, height);
-  if (size.first != int(width) || size.second != int(height)) return -1;
-  // enc_config_set can succeed when the first frame at the new size would
-  // exceed the sequence header. Only reconfigure in place within its bounds.
-  if (inited_ && frame_for_encode_ && size.first <= config_.init_width &&
-      size.second <= config_.init_height) {
-    auto updated = aom_av1_encoder_config_;
-    updated.g_w = width;
-    updated.g_h = height;
-    auto* image = aom_img_wrap(nullptr, AOM_IMG_FMT_NV12, width, height, 1, nullptr);
-    if (!image) return -1;
-    if (aom_codec_enc_config_set(&aom_av1_encoder_ctx_, &updated) == AOM_CODEC_OK) {
-      aom_img_free(frame_for_encode_);
-      frame_for_encode_ = image;
-      aom_av1_encoder_config_ = updated;
-      frame_width_ = width;
-      frame_height_ = height;
-      force_i_frame_.store(true);
-      return 0;
-    }
-    aom_img_free(image);
+  LOG_INFO("Reset encode resolution from [{}x{}] to [{}x{}]]", frame_width_,
+           frame_height_, width, height);
+
+  frame_width_ = width;
+  frame_height_ = height;
+
+  aom_av1_encoder_config_.g_w = width;
+  aom_av1_encoder_config_.g_h = height;
+
+  if (frame_for_encode_ != nullptr) {
+    aom_img_free(frame_for_encode_);
+    frame_for_encode_ = aom_img_wrap(nullptr, AOM_IMG_FMT_NV12, frame_width_,
+                                     frame_height_, 1, nullptr);
   }
-  auto config = config_;
-  config.init_width = width;
-  config.init_height = height;
-  config.average_bitrate = target_bitrate_ * 1000;
-  if (Release() != 0 || Init(config) != 0) return -1;
-  force_i_frame_.store(true);
-  return 0;
+
+  return aom_codec_enc_config_set(&aom_av1_encoder_ctx_,
+                                  &aom_av1_encoder_config_);
 }
 
 AomAv1Encoder::AomAv1Encoder(std::shared_ptr<SystemClock> clock)
@@ -143,22 +131,13 @@ AomAv1Encoder::~AomAv1Encoder() {
 }
 
 int AomAv1Encoder::Init(const MediaCodecConfig& config) {
-  const auto [width, height] = PrepareEncodeResolution(config.init_width, config.init_height);
-  if (width == 0) return -1;
-  config_ = config;
-  config_.init_width = width;
-  config_.init_height = height;
-  frame_width_ = width;
-  frame_height_ = height;
+  frame_width_ = config.init_width;
+  frame_height_ = config.init_height;
   key_frame_interval_ = config.key_frame_interval;
+  target_bitrate_ = config.average_bitrate;
   max_bitrate_ = config.max_bitrate;
-  target_bitrate_ =
-      ClampEncoderTargetBitrate(config.average_bitrate, max_bitrate_) / 1000;
   max_payload_size_ = config.max_payload_size;
   max_fps_ = config.max_frame_rate;
-  disable_frame_dropping_ =
-      config.video_degradation_preference ==
-      MiniRtcVideoDegradationPreference::MaintainFrameRate;
 
   // Initialize encoder configuration structure with default values
   aom_codec_err_t ret = aom_codec_enc_config_default(
@@ -174,7 +153,8 @@ int AomAv1Encoder::Init(const MediaCodecConfig& config) {
   aom_av1_encoder_config_.g_threads = 8;
   aom_av1_encoder_config_.g_timebase.num = 1;
   aom_av1_encoder_config_.g_timebase.den = kRtpTicksPerSecond;
-  aom_av1_encoder_config_.rc_target_bitrate = target_bitrate_;
+  aom_av1_encoder_config_.rc_target_bitrate =
+      max_bitrate_ / 1000;  // kilobits/sec.
   aom_av1_encoder_config_.rc_dropframe_thresh =
       (!disable_frame_dropping_) ? 30 : 0;
   aom_av1_encoder_config_.g_input_bit_depth = kBitDepth;
@@ -183,16 +163,15 @@ int AomAv1Encoder::Init(const MediaCodecConfig& config) {
   aom_av1_encoder_config_.rc_max_quantizer = kQpMax;
   aom_av1_encoder_config_.g_usage = kUsageProfile;
   aom_av1_encoder_config_.g_error_resilient = 0;
-  aom_av1_encoder_config_.rc_undershoot_pct = 50;
-  aom_av1_encoder_config_.rc_buf_initial_sz = 600;
-  aom_av1_encoder_config_.rc_buf_optimal_sz = 600;
-  aom_av1_encoder_config_.rc_buf_sz = 1000;
+  // aom_av1_encoder_config_.rc_undershoot_pct = 50;
+  // aom_av1_encoder_config_.rc_overshoot_pct = 50;
+  // aom_av1_encoder_config_.rc_buf_initial_sz = 600;
+  // aom_av1_encoder_config_.rc_buf_optimal_sz = 600;
+  // aom_av1_encoder_config_.rc_buf_sz = 1000;
   // Low-latency settings.
-  aom_av1_encoder_config_.rc_end_usage = AOM_CBR;
+  aom_av1_encoder_config_.rc_end_usage = AOM_VBR;    // cbr mode
   aom_av1_encoder_config_.g_pass = AOM_RC_ONE_PASS;  // One-pass rate control
   aom_av1_encoder_config_.g_lag_in_frames = kLagInFrames;  // No look ahead
-  aom_av1_encoder_config_.rc_overshoot_pct =
-      EncoderOvershootPercent(target_bitrate_ * 1000, max_bitrate_);
 
   if (frame_for_encode_ != nullptr) {
     aom_img_free(frame_for_encode_);
@@ -213,12 +192,7 @@ int AomAv1Encoder::Init(const MediaCodecConfig& config) {
   inited_ = true;
 
   // Set control parameters
-  SET_ENCODER_PARAM_OR_RETURN_ERROR(
-      AOME_SET_CPUUSED,
-      config.video_degradation_preference ==
-              MiniRtcVideoDegradationPreference::MaintainFrameRate
-          ? 11
-          : 8);  // 6 - 11; larger values favor throughput.
+  SET_ENCODER_PARAM_OR_RETURN_ERROR(AOME_SET_CPUUSED, 11);  // 6 - 11
   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_CDEF, 0);
   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_TPL_MODEL, 0);
   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_OBMC, 0);
@@ -231,23 +205,19 @@ int AomAv1Encoder::Init(const MediaCodecConfig& config) {
   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_CFL_INTRA, 0);
   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_DELTAQ_MODE, 0);
   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_ORDER_HINT, 0);
-  if (!config.UseDesktopRealtimeRateControl() ||
-      !SetEncoderControlParameters(AV1E_SET_AQ_MODE, 0)) {
-    SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_AQ_MODE, 3);
-  }
+  SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_AQ_MODE, 3);
   SET_ENCODER_PARAM_OR_RETURN_ERROR(AOME_SET_MAX_INTRA_BITRATE_PCT, 300);
   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_COEFF_COST_UPD_FREQ, 2);
   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_MODE_COST_UPD_FREQ, 2);
   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_MV_COST_UPD_FREQ, 3);
 
-  SET_ENCODER_PARAM_OR_RETURN_ERROR(
-      AV1E_SET_TUNE_CONTENT,
-      config.video_content_type == MiniRtcVideoContentType::ScreenContent
-          ? AOM_CONTENT_SCREEN
-          : AOM_CONTENT_DEFAULT);
-  SET_ENCODER_PARAM_OR_RETURN_ERROR(
-      AV1E_SET_ENABLE_PALETTE,
-      config.video_content_type == MiniRtcVideoContentType::ScreenContent ? 1 : 0);
+  // if (codec_settings->mode == VideoCodecMode::kScreensharing) {
+  //   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_TUNE_CONTENT,
+  //                                     AOM_CONTENT_SCREEN);
+  //   SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_PALETTE, 1);
+  // } else {
+  // SET_ENCODER_PARAM_OR_RETURN_ERROR(AV1E_SET_ENABLE_PALETTE, 0);
+  // }
 
   // if (aom_av1_encoder_config_.g_threads == 8) {
   //   // Values passed to AV1E_SET_TILE_ROWS and AV1E_SET_TILE_COLUMNS are
@@ -302,12 +272,11 @@ int AomAv1Encoder::Init(const MediaCodecConfig& config) {
 
   frame_for_encode_ = aom_img_wrap(nullptr, AOM_IMG_FMT_NV12, frame_width_,
                                    frame_height_, 1, nullptr);
-  if (!frame_for_encode_) return -1;
 
 #ifdef SAVE_RECEIVED_NV12_STREAM
   nv12_file_name_ = "received_nv12_stream_" +
                     std::to_string(reinterpret_cast<uintptr_t>(this)) + ".yuv";
-  if (!file_nv12_) file_nv12_ = fopen(nv12_file_name_.c_str(), "w+b");
+  file_nv12_ = fopen(nv12_file_name_.c_str(), "w+b");
   if (!file_nv12_) {
     LOG_ERROR("Fail to open {}", nv12_file_name_.c_str());
   }
@@ -316,7 +285,7 @@ int AomAv1Encoder::Init(const MediaCodecConfig& config) {
 #ifdef SAVE_ENCODED_AV1_STREAM
   av1_file_name_ = "encoded_h264_stream_" +
                    std::to_string(reinterpret_cast<uintptr_t>(this)) + ".ivf";
-  if (!file_av1_) file_av1_ = fopen(av1_file_name_.c_str(), "w+b");
+  file_av1_ = fopen(av1_file_name_.c_str(), "w+b");
   if (!file_av1_) {
     LOG_ERROR("Fail to open {}", av1_file_name_.c_str());
   }
@@ -345,7 +314,7 @@ int AomAv1Encoder::Encode(
     encoded_frame_ = new uint8_t[encoded_frame_capacity_];
   }
 
-  if (!frame_for_encode_ || raw_frame.Width() != frame_width_ ||
+  if (raw_frame.Width() != frame_width_ ||
       raw_frame.Height() != frame_height_) {
     if (AOM_CODEC_OK !=
         ResetEncodeResolution(raw_frame.Width(), raw_frame.Height())) {
@@ -367,11 +336,13 @@ int AomAv1Encoder::Encode(
   frame_for_encode_->stride[AOM_PLANE_U] = raw_frame.Width();
   frame_for_encode_->stride[AOM_PLANE_V] = 0;
 
-  const bool force_key_frame = force_i_frame_.exchange(false);
-  if (0 == seq_++ % key_frame_interval_ || force_key_frame) {
+  VideoFrameType frame_type;
+  if (0 == seq_++ % key_frame_interval_ || force_i_frame_) {
     force_i_frame_flags_ = AOM_EFLAG_FORCE_KF;
+    frame_type = VideoFrameType::kVideoFrameKey;
   } else {
     force_i_frame_flags_ = 0;
+    frame_type = VideoFrameType::kVideoFrameDelta;
   }
 
   // Encode a frame. The presentation timestamp `pts` should not use real
@@ -380,9 +351,6 @@ int AomAv1Encoder::Encode(
   ret = aom_codec_encode(&aom_av1_encoder_ctx_, frame_for_encode_, timestamp_,
                          duration, force_i_frame_flags_);
   if (ret != AOM_CODEC_OK) {
-    if (force_key_frame) {
-      force_i_frame_.store(true);
-    }
     LOG_ERROR("Encode failed: {}, {}",
               aom_codec_error_detail(&aom_av1_encoder_ctx_),
               aom_codec_build_config());
@@ -396,25 +364,20 @@ int AomAv1Encoder::Encode(
       memcpy(encoded_frame_, pkt->data.frame.buf, pkt->data.frame.sz);
       encoded_frame_size_ = pkt->data.frame.sz;
 
-      int qp = -1;
-      const bool has_qp =
-          aom_codec_control(&aom_av1_encoder_ctx_,
-                            AOME_GET_LAST_QUANTIZER_64, &qp) == AOM_CODEC_OK;
+      if (pkt->data.frame.flags & AOM_FRAME_IS_KEY) {
+        int qp = -1;
+        SET_ENCODER_PARAM_OR_RETURN_ERROR(AOME_GET_LAST_QUANTIZER, &qp);
+        LOG_INFO("Encoded frame qp = {}", qp);
+      }
 
       if (on_encoded_image) {
         EncodedFrame encoded_frame(encoded_frame_, encoded_frame_size_,
                                    raw_frame.Width(), raw_frame.Height());
-        encoded_frame.SetFrameType(
-            (pkt->data.frame.flags & AOM_FRAME_IS_KEY)
-                ? VideoFrameType::kVideoFrameKey
-                : VideoFrameType::kVideoFrameDelta);
+        encoded_frame.SetFrameType(frame_type);
         encoded_frame.SetEncodedWidth(raw_frame.Width());
         encoded_frame.SetEncodedHeight(raw_frame.Height());
         encoded_frame.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
         encoded_frame.SetEncodedTimestamp(clock_->CurrentTime());
-        if (has_qp) {
-          encoded_frame.SetQp(qp, 0, 63, false);
-        }
         on_encoded_image(encoded_frame);
 #ifdef SAVE_ENCODED_AV1_STREAM
         fwrite(encoded_frame_, 1, encoded_frame_size_, file_av1_);
@@ -432,29 +395,13 @@ int AomAv1Encoder::ForceIdr() {
 }
 
 int AomAv1Encoder::SetTargetBitrate(int bitrate) {
-  if (bitrate <= 0) {
-    return -1;
-  }
-  const int clamped_bitrate =
-      ClampEncoderTargetBitrate(bitrate, max_bitrate_);
-  if (clamped_bitrate != bitrate) {
-    LOG_WARN("AOM AV1 target bitrate clamped: requested={} max={}", bitrate,
-             max_bitrate_);
-  }
-  const int target_bitrate_kbps = clamped_bitrate / 1000;
-  aom_codec_enc_cfg_t updated_config = aom_av1_encoder_config_;
-  updated_config.rc_target_bitrate = target_bitrate_kbps;
-  updated_config.rc_overshoot_pct =
-      EncoderOvershootPercent(clamped_bitrate, max_bitrate_);
+  target_bitrate_ = bitrate / 1000;
+  aom_av1_encoder_config_.rc_target_bitrate = target_bitrate_;
   aom_codec_err_t error_code =
-      aom_codec_enc_config_set(&aom_av1_encoder_ctx_, &updated_config);
+      aom_codec_enc_config_set(&aom_av1_encoder_ctx_, &aom_av1_encoder_config_);
   if (error_code != AOM_CODEC_OK) {
     LOG_ERROR("Set bitrate failed, return {}", (int)error_code);
-    return -1;
   }
-
-  target_bitrate_ = target_bitrate_kbps;
-  aom_av1_encoder_config_ = updated_config;
   return 0;
 }
 

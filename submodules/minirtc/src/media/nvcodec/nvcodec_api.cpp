@@ -5,19 +5,11 @@
 #include <dlfcn.h>
 #endif
 
-#include <mutex>
-
 #include "log.h"
 
 namespace minirtc {
 
-// Successful loads are process-lifetime. Unloading NVIDIA's driver modules
-// while codecs or driver callbacks may still exist leaves cached entry points
-// dangling and lets one transport invalidate another.
-static bool cuda_driver_loaded = false;
-static bool nvencode_api_loaded = false;
-static bool nvdecode_api_loaded = false;
-static std::mutex nvcodec_dll_mutex;
+static bool nvcodec_dll_loaded = false;
 
 TcuInit cuInit_ld = NULL;
 TcuDeviceGet cuDeviceGet_ld = NULL;
@@ -33,19 +25,8 @@ TcuMemAllocPitch cuMemAllocPitch_ld = NULL;
 TcuMemFree cuMemFree_ld = NULL;
 TcuMemcpy2DAsync cuMemcpy2DAsync_ld = NULL;
 TcuStreamSynchronize cuStreamSynchronize_ld = NULL;
-TcuStreamCreate cuStreamCreate_ld = NULL;
-TcuStreamDestroy cuStreamDestroy_ld = NULL;
 TcuMemcpy2D cuMemcpy2D_ld = NULL;
 TcuMemcpy2DUnaligned cuMemcpy2DUnaligned_ld = NULL;
-
-#ifdef _WIN32
-TcuGraphicsGLRegisterBuffer cuGraphicsGLRegisterBuffer_ld = NULL;
-TcuGraphicsUnregisterResource cuGraphicsUnregisterResource_ld = NULL;
-TcuGraphicsMapResources cuGraphicsMapResources_ld = NULL;
-TcuGraphicsUnmapResources cuGraphicsUnmapResources_ld = NULL;
-TcuGraphicsResourceGetMappedPointer cuGraphicsResourceGetMappedPointer_ld =
-    NULL;
-#endif
 
 TcuvidCtxLockCreate cuvidCtxLockCreate_ld = NULL;
 TcuvidGetDecoderCaps cuvidGetDecoderCaps_ld = NULL;
@@ -103,56 +84,6 @@ static void FreeLibraryHelper(void** library) {
   }
 }
 
-static void ResetCudaFunctions() {
-  cuInit_ld = NULL;
-  cuDeviceGet_ld = NULL;
-  cuDeviceGetCount_ld = NULL;
-  cuCtxCreate_ld = NULL;
-  cuCtxDestroy_ld = NULL;
-  cuDeviceGetName_ld = NULL;
-  cuGetErrorName_ld = NULL;
-  cuCtxPushCurrent_ld = NULL;
-  cuCtxPopCurrent_ld = NULL;
-  cuMemAlloc_ld = NULL;
-  cuMemAllocPitch_ld = NULL;
-  cuMemFree_ld = NULL;
-  cuMemcpy2DAsync_ld = NULL;
-  cuStreamSynchronize_ld = NULL;
-  cuStreamCreate_ld = NULL;
-  cuStreamDestroy_ld = NULL;
-  cuMemcpy2D_ld = NULL;
-  cuMemcpy2DUnaligned_ld = NULL;
-
-#ifdef _WIN32
-  cuGraphicsGLRegisterBuffer_ld = NULL;
-  cuGraphicsUnregisterResource_ld = NULL;
-  cuGraphicsMapResources_ld = NULL;
-  cuGraphicsUnmapResources_ld = NULL;
-  cuGraphicsResourceGetMappedPointer_ld = NULL;
-#endif
-}
-
-static void ResetNvDecodeFunctions() {
-  cuvidCtxLockCreate_ld = NULL;
-  cuvidGetDecoderCaps_ld = NULL;
-  cuvidCreateDecoder_ld = NULL;
-  cuvidDestroyDecoder_ld = NULL;
-  cuvidDecodePicture_ld = NULL;
-  cuvidGetDecodeStatus_ld = NULL;
-  cuvidReconfigureDecoder_ld = NULL;
-  cuvidMapVideoFrame_ld = NULL;
-  cuvidUnmapVideoFrame_ld = NULL;
-  cuvidCtxLockDestroy_ld = NULL;
-  cuvidCreateVideoParser_ld = NULL;
-  cuvidParseVideoData_ld = NULL;
-  cuvidDestroyVideoParser_ld = NULL;
-}
-
-static void ResetNvEncodeFunctions() {
-  NvEncodeAPICreateInstance_ld = NULL;
-  NvEncodeAPIGetMaxSupportedVersion_ld = NULL;
-}
-
 static int LoadFunctionHelper(void* library, void** func,
                               const char* funcName) {
 #ifdef _WIN32
@@ -167,15 +98,14 @@ static int LoadFunctionHelper(void* library, void** func,
   return 0;
 }
 
-int LoadCudaDriver() {
-  std::lock_guard<std::mutex> lock(nvcodec_dll_mutex);
-
-  if (cuda_driver_loaded) {
+int LoadNvCodecDll() {
+  if (nvcodec_dll_loaded) {
     return 0;
   }
 
   if (LoadLibraryHelper(reinterpret_cast<void**>(&nvcuda_dll), "nvcuda.dll",
-                        "libcuda.so.1") != 0) {
+                        "libcuda.so") != 0) {
+    FreeLibraryHelper(reinterpret_cast<void**>(&nvcuda_dll));
     return -1;
   }
 
@@ -206,30 +136,16 @@ int LoadCudaDriver() {
                          "cuMemcpy2DAsync_v2") != 0 ||
       LoadFunctionHelper(nvcuda_dll, (void**)&cuStreamSynchronize_ld,
                          "cuStreamSynchronize") != 0 ||
-      LoadFunctionHelper(nvcuda_dll, (void**)&cuStreamCreate_ld,
-                         "cuStreamCreate") != 0 ||
-      LoadFunctionHelper(nvcuda_dll, (void**)&cuStreamDestroy_ld,
-                         "cuStreamDestroy_v2") != 0 ||
       LoadFunctionHelper(nvcuda_dll, (void**)&cuMemcpy2D_ld, "cuMemcpy2D_v2") !=
           0 ||
       LoadFunctionHelper(nvcuda_dll, (void**)&cuMemcpy2DUnaligned_ld,
                          "cuMemcpy2DUnaligned_v2") != 0) {
     FreeLibraryHelper(reinterpret_cast<void**>(&nvcuda_dll));
-    ResetCudaFunctions();
-    return -1;
   }
 
-  cuda_driver_loaded = true;
-  return 0;
-}
-
-int LoadNvDecodeApi() {
-  if (LoadCudaDriver() != 0) return -1;
-  std::lock_guard<std::mutex> lock(nvcodec_dll_mutex);
-  if (nvdecode_api_loaded) return 0;
-
   if (LoadLibraryHelper(reinterpret_cast<void**>(&nvcuvid_dll), "nvcuvid.dll",
-                        "libnvcuvid.so.1") != 0) {
+                        "libnvcuvid.so") != 0) {
+    FreeLibraryHelper(reinterpret_cast<void**>(&nvcuvid_dll));
     return -1;
   }
 
@@ -260,22 +176,12 @@ int LoadNvDecodeApi() {
       LoadFunctionHelper(nvcuvid_dll, (void**)&cuvidDestroyVideoParser_ld,
                          "cuvidDestroyVideoParser") != 0) {
     FreeLibraryHelper(reinterpret_cast<void**>(&nvcuvid_dll));
-    ResetNvDecodeFunctions();
     return -1;
   }
 
-  nvdecode_api_loaded = true;
-  LOG_INFO("Load NVDEC API success");
-  return 0;
-}
-
-int LoadNvEncodeApi() {
-  if (LoadCudaDriver() != 0) return -1;
-  std::lock_guard<std::mutex> lock(nvcodec_dll_mutex);
-  if (nvencode_api_loaded) return 0;
-
   if (LoadLibraryHelper(reinterpret_cast<void**>(&nvencodeapi_dll),
-                        "nvEncodeAPI64.dll", "libnvidia-encode.so.1") != 0) {
+                        "nvEncodeAPI64.dll", "libnvidia-encode.so") != 0) {
+    FreeLibraryHelper(reinterpret_cast<void**>(&nvencodeapi_dll));
     return -1;
   }
 
@@ -285,62 +191,31 @@ int LoadNvEncodeApi() {
                          (void**)&NvEncodeAPIGetMaxSupportedVersion_ld,
                          "NvEncodeAPIGetMaxSupportedVersion") != 0) {
     FreeLibraryHelper(reinterpret_cast<void**>(&nvencodeapi_dll));
-    ResetNvEncodeFunctions();
     return -1;
   }
 
-  nvencode_api_loaded = true;
-  LOG_INFO("Load NVENC API success");
+  LOG_INFO("Load NvCodec API success");
+
+  nvcodec_dll_loaded = true;
+
   return 0;
 }
 
-int LoadNvCodecDll() {
-  const int encode = LoadNvEncodeApi();
-  const int decode = LoadNvDecodeApi();
-  return encode == 0 && decode == 0 ? 0 : -1;
-}
-
-#ifdef _WIN32
-int LoadCudaGraphicsInterop() {
-  if (LoadCudaDriver() != 0) {
-    return -1;
+int ReleaseNvCodecDll() {
+  if (nvcuda_dll != NULL) {
+    FreeLibraryHelper(reinterpret_cast<void**>(&nvcuda_dll));
   }
 
-  std::lock_guard<std::mutex> lock(nvcodec_dll_mutex);
-  if (cuGraphicsGLRegisterBuffer_ld && cuGraphicsUnregisterResource_ld &&
-      cuGraphicsMapResources_ld && cuGraphicsUnmapResources_ld &&
-      cuGraphicsResourceGetMappedPointer_ld) {
-    return 0;
+  if (nvcuvid_dll != NULL) {
+    FreeLibraryHelper(reinterpret_cast<void**>(&nvcuvid_dll));
   }
 
-  if (LoadFunctionHelper(nvcuda_dll,
-                         reinterpret_cast<void**>(
-                             &cuGraphicsGLRegisterBuffer_ld),
-                         "cuGraphicsGLRegisterBuffer") != 0 ||
-      LoadFunctionHelper(nvcuda_dll,
-                         reinterpret_cast<void**>(
-                             &cuGraphicsUnregisterResource_ld),
-                         "cuGraphicsUnregisterResource") != 0 ||
-      LoadFunctionHelper(
-          nvcuda_dll, reinterpret_cast<void**>(&cuGraphicsMapResources_ld),
-          "cuGraphicsMapResources") != 0 ||
-      LoadFunctionHelper(
-          nvcuda_dll, reinterpret_cast<void**>(&cuGraphicsUnmapResources_ld),
-          "cuGraphicsUnmapResources") != 0 ||
-      LoadFunctionHelper(nvcuda_dll,
-                         reinterpret_cast<void**>(
-                             &cuGraphicsResourceGetMappedPointer_ld),
-                         "cuGraphicsResourceGetMappedPointer_v2") != 0) {
-    cuGraphicsGLRegisterBuffer_ld = NULL;
-    cuGraphicsUnregisterResource_ld = NULL;
-    cuGraphicsMapResources_ld = NULL;
-    cuGraphicsUnmapResources_ld = NULL;
-    cuGraphicsResourceGetMappedPointer_ld = NULL;
-    return -1;
+  if (nvencodeapi_dll != NULL) {
+    FreeLibraryHelper(reinterpret_cast<void**>(&nvencodeapi_dll));
   }
 
-  LOG_INFO("Load CUDA/OpenGL interop API success");
+  LOG_INFO("Release NvCodec API success");
+
   return 0;
 }
-#endif
 }  // namespace minirtc

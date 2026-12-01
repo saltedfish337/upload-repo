@@ -1,5 +1,4 @@
 #include "openh264_encoder.h"
-#include "video_frame_rate.h"
 
 #include <chrono>
 
@@ -46,7 +45,7 @@ OpenH264Encoder::OpenH264Encoder(std::shared_ptr<SystemClock> clock)
 
 OpenH264Encoder::~OpenH264Encoder() {
   if (encoded_frame_) {
-    delete[] encoded_frame_;
+    delete encoded_frame_;
     encoded_frame_ = nullptr;
   }
 
@@ -83,32 +82,19 @@ int OpenH264Encoder::InitEncoderParams(int width, int height) {
   }
 
   ret = openh264_encoder_->GetDefaultParams(&encoder_params_);
-  encoder_params_.iUsageType =
-      video_content_type_ == MiniRtcVideoContentType::ScreenContent
-          ? SCREEN_CONTENT_REAL_TIME
-          : CAMERA_VIDEO_REAL_TIME;
+  // if (codec_.mode == VideoCodecMode::kRealtimeVideo) {  //
+  encoder_params_.iUsageType = CAMERA_VIDEO_REAL_TIME;
+  // } else if (codec_.mode == VideoCodecMode::kScreensharing) {
+  // encoder_params_.iUsageType = SCREEN_CONTENT_REAL_TIME;
+  // }
 
   encoder_params_.iPicWidth = width;
   encoder_params_.iPicHeight = height;
   encoder_params_.iTargetBitrate = target_bitrate_;
-  // OpenH264's iMaxBitrate is a short-term peak limit. Keep the OpenH264 limit
-  // unspecified and enforce the configured ceiling before SetTargetBitrate.
   encoder_params_.iMaxBitrate = UNSPECIFIED_BIT_RATE;
   encoder_params_.iRCMode = RC_BITRATE_MODE;
-  // OpenH264 also disables AQ during validation for SCREEN_CONTENT_REAL_TIME.
-  if (desktop_realtime_rate_control_) encoder_params_.bEnableAdaptiveQuant = false;
   encoder_params_.fMaxFrameRate = max_fps_;
-  encoder_params_.iComplexityMode =
-      video_degradation_preference_ ==
-              MiniRtcVideoDegradationPreference::MaintainFrameRate
-          ? LOW_COMPLEXITY
-          : MEDIUM_COMPLEXITY;
-  // Frame-rate priority lowers resolution before the encoder is allowed to
-  // skip. Quality and balanced modes let rate control reduce temporal output
-  // before spending more bandwidth on every captured frame.
-  encoder_params_.bEnableFrameSkip =
-      video_degradation_preference_ !=
-      MiniRtcVideoDegradationPreference::MaintainFrameRate;
+  encoder_params_.bEnableFrameSkip = false;
   encoder_params_.uiIntraPeriod = key_frame_interval_;
   encoder_params_.eSpsPpsIdStrategy = SPS_LISTING;
   encoder_params_.uiMaxNalSize = max_payload_size_;
@@ -128,7 +114,7 @@ int OpenH264Encoder::InitEncoderParams(int width, int height) {
       encoder_params_.iTargetBitrate;
   encoder_params_.sSpatialLayers[0].iMaxSpatialBitrate =
       encoder_params_.iMaxBitrate;
-  encoder_params_.sSpatialLayers[0].uiLevelIdc = max_fps_ > 60 ? LEVEL_UNKNOWN : LEVEL_5_2;
+  encoder_params_.sSpatialLayers[0].uiLevelIdc = LEVEL_5_2;
 
   // SingleNalUnit
   encoder_params_.sSpatialLayers[0].sSliceArgument.uiSliceNum = 0;
@@ -142,11 +128,11 @@ int OpenH264Encoder::InitEncoderParams(int width, int height) {
 
 int OpenH264Encoder::ResetEncodeResolution(unsigned int width,
                                            unsigned int height) {
-  const auto size = PrepareEncodeResolution(width, height);
-  if (size.first != int(width) || size.second != int(height)) return -1;
+  frame_width_ = width;
+  frame_height_ = height;
+
   if (openh264_encoder_) {
     openh264_encoder_->Uninitialize();
-    frame_width_ = frame_height_ = 0;
   } else {
     LOG_ERROR("Invalid openh264 encoder");
     return -1;
@@ -162,29 +148,17 @@ int OpenH264Encoder::ResetEncodeResolution(unsigned int width,
     return -1;
   }
 
-  // Restart the GOP so Encode() requests an IDR from the newly initialized
-  // encoder, rather than relying on a request made against the old instance.
-  frame_width_ = width;
-  frame_height_ = height;
-  seq_ = 0;
-
   return 0;
 }
 
 int OpenH264Encoder::Init(const MediaCodecConfig& config) {
-  const auto [width, height] = PrepareEncodeResolution(config.init_width, config.init_height);
-  if (width == 0) return -1;
-  frame_width_ = width;
-  frame_height_ = height;
+  frame_width_ = config.init_width;
+  frame_height_ = config.init_height;
   key_frame_interval_ = config.key_frame_interval;
+  target_bitrate_ = config.init_bitrate;
   max_bitrate_ = config.max_bitrate;
-  target_bitrate_ =
-      ClampEncoderTargetBitrate(config.init_bitrate, max_bitrate_);
   max_payload_size_ = config.max_payload_size;
   max_fps_ = config.max_frame_rate;
-  desktop_realtime_rate_control_ = config.UseDesktopRealtimeRateControl();
-  video_content_type_ = config.video_content_type;
-  video_degradation_preference_ = config.video_degradation_preference;
 
   // Create encoder.
   if (WelsCreateSVCEncoder(&openh264_encoder_) != 0) {
@@ -276,20 +250,19 @@ int OpenH264Encoder::Encode(
   Nv12ToI420((unsigned char*)raw_frame.Buffer(), raw_frame.Width(),
              raw_frame.Height(), yuv420p_frame_);
 
+  VideoFrameType frame_type;
   if (0 == seq_++ % key_frame_interval_) {
-    if (ForceIdr() != 0) {
-      LOG_ERROR("Failed to request OpenH264 IDR frame");
-      return -1;
-    }
+    ForceIdr();
+    frame_type = VideoFrameType::kVideoFrameKey;
+  } else {
+    frame_type = VideoFrameType::kVideoFrameDelta;
   }
 
   raw_frame_ = {0};
   raw_frame_.iPicWidth = encoder_params_.iPicWidth;
   raw_frame_.iPicHeight = encoder_params_.iPicHeight;
   raw_frame_.iColorFormat = EVideoFormatType::videoFormatI420;
-  // MiniRTC timestamps are microseconds; OpenH264 rate control expects ms.
-  // Keep the original timestamp on EncodedFrame for RTP and latency tracking.
-  raw_frame_.uiTimeStamp = raw_frame.CapturedTimestamp() / 1000;
+  raw_frame_.uiTimeStamp = raw_frame.CapturedTimestamp();
 
   raw_frame_.iStride[0] = encoder_params_.iPicWidth;
   raw_frame_.iStride[1] = raw_frame_.iStride[2] =
@@ -310,12 +283,6 @@ int OpenH264Encoder::Encode(
               enc_ret);
     return -1;
   }
-
-  const VideoFrameType frame_type =
-      info.eFrameType == videoFrameTypeIDR ||
-              info.eFrameType == videoFrameTypeI
-          ? VideoFrameType::kVideoFrameKey
-          : VideoFrameType::kVideoFrameDelta;
 
   if (info.eFrameType == videoFrameTypeSkip) {
     return 0;
@@ -353,11 +320,6 @@ int OpenH264Encoder::Encode(
   }
   encoded_frame_size_ = encoded_frame_size;
 
-  SEncoderStatistics encoder_statistics{};
-  const bool has_qp =
-      openh264_encoder_->GetOption(ENCODER_OPTION_GET_STATISTICS,
-                                   &encoder_statistics) == cmResultSuccess;
-
   if (on_encoded_image && encoded_frame_size_ > 0) {
     EncodedFrame encoded_frame(encoded_frame_, encoded_frame_size_,
                                raw_frame_.iPicWidth, raw_frame_.iPicHeight);
@@ -366,10 +328,6 @@ int OpenH264Encoder::Encode(
     encoded_frame.SetEncodedHeight(raw_frame_.iPicHeight);
     encoded_frame.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
     encoded_frame.SetEncodedTimestamp(clock_->CurrentTime());
-    if (has_qp) {
-      encoded_frame.SetQp(static_cast<int>(encoder_statistics.uiAverageFrameQP),
-                          0, 51, true);
-    }
     on_encoded_image(encoded_frame);
 #ifdef SAVE_ENCODED_H264_STREAM
     if (file_h264_) {
@@ -390,44 +348,17 @@ int OpenH264Encoder::ForceIdr() {
 }
 
 int OpenH264Encoder::SetTargetBitrate(int bitrate) {
-  if (!openh264_encoder_ || bitrate <= 0) {
+  if (!openh264_encoder_) {
     return -1;
   }
 
-  const int new_target_bitrate =
-      ClampEncoderTargetBitrate(bitrate, max_bitrate_);
-  if (new_target_bitrate != bitrate) {
-    LOG_WARN("OpenH264 target bitrate clamped: requested={} max={}", bitrate,
-             max_bitrate_);
-  }
-  SBitrateInfo target_bitrate{};
-  target_bitrate.iLayer = SPATIAL_LAYER_ALL;
-  target_bitrate.iBitrate = new_target_bitrate;
-  const int result = openh264_encoder_->SetOption(ENCODER_OPTION_BITRATE,
-                                                   &target_bitrate);
-  if (result != cmResultSuccess) {
-    LOG_ERROR("Failed to set OpenH264 target bitrate: {}",
-              new_target_bitrate);
-    return result;
-  }
+  target_bitrate_ = bitrate;
+  encoder_params_.iTargetBitrate = target_bitrate_;
 
-  target_bitrate_ = new_target_bitrate;
-  encoder_params_.iTargetBitrate = new_target_bitrate;
-  encoder_params_.sSpatialLayers[0].iSpatialBitrate = new_target_bitrate;
-  return 0;
-}
-
-int OpenH264Encoder::SetTargetFrameRate(int frame_rate) {
-  if (!openh264_encoder_ || frame_rate < 1 || frame_rate > kMaxVideoFrameRate) return -1;
-  if (frame_rate == max_fps_) return 0;
-  float fps = static_cast<float>(frame_rate);
-  const int result =
-      openh264_encoder_->SetOption(ENCODER_OPTION_FRAME_RATE, &fps);
-  if (result != cmResultSuccess) return result;
-  max_fps_ = frame_rate;
-  encoder_params_.fMaxFrameRate = fps;
-  encoder_params_.sSpatialLayers[0].fFrameRate = fps;
-  return 0;
+  SBitrateInfo target_bitrate;
+  memset(&target_bitrate, 0, sizeof(SBitrateInfo));
+  target_bitrate.iLayer = SPATIAL_LAYER_ALL, target_bitrate.iBitrate = bitrate;
+  return openh264_encoder_->SetOption(ENCODER_OPTION_BITRATE, &target_bitrate);
 }
 
 int OpenH264Encoder::Release() {

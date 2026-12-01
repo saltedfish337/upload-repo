@@ -9,7 +9,7 @@
 
 using namespace minirtc;
 
-struct MiniRtcPeer {
+struct Peer {
   PeerConnection* peer_connection;
   PeerConnectionParams pc_params;
 };

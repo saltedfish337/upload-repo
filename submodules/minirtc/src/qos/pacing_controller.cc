@@ -59,6 +59,7 @@ PacingController::PacingController(Clock* clock, PacketSender* packet_sender,
       send_padding_if_silent_(true),
       pace_audio_(false),
       ignore_transport_overhead_(false),
+      fast_retransmissions_(true),
       keyframe_flushing_(configuration.keyframe_flushing),
       transport_overhead_per_packet_(DataSize::Zero()),
       send_burst_interval_(configuration.send_burst_interval),
@@ -95,9 +96,6 @@ void PacingController::CreateProbeClusters(
   for (const ProbeClusterConfig probe_cluster_config : probe_cluster_configs) {
     prober_.CreateProbeCluster(probe_cluster_config);
   }
-  if (!probe_cluster_configs.empty()) {
-    ClearProbingSendFailure("new_probe_cluster");
-  }
 }
 
 void PacingController::Pause() {
@@ -109,29 +107,20 @@ void PacingController::Pause() {
 }
 
 void PacingController::Resume() {
-  const Timestamp now = CurrentTime();
   if (paused_) {
     LOG_INFO("PacedSender resumed.");
-    // Time spent deliberately paused must not be treated as a delayed pacer
-    // invocation. Resetting the accounting origin also avoids granting a
-    // burst-sized media budget on resume.
-    last_process_time_ = now;
   }
   paused_ = false;
-  packet_queue_.SetPauseState(false, now);
+  packet_queue_.SetPauseState(false, CurrentTime());
 }
 
 bool PacingController::IsPaused() const { return paused_; }
 
 void PacingController::SetCongested(bool congested) {
-  const bool congestion_cleared = congested_ && !congested;
-  if (congestion_cleared) {
+  if (congested_ && !congested) {
     UpdateBudgetWithElapsedTime(UpdateTimeAndGetElapsed(CurrentTime()));
   }
   congested_ = congested;
-  if (congestion_cleared) {
-    ClearProbingSendFailure("congestion_cleared");
-  }
 }
 
 void PacingController::SetCircuitBreakerThreshold(int num_iterations) {
@@ -139,8 +128,7 @@ void PacingController::SetCircuitBreakerThreshold(int num_iterations) {
 }
 
 void PacingController::RemovePacketsForSsrc(uint32_t ssrc) {
-  for (const auto& packet : packet_queue_.RemovePacketsForSsrc(ssrc))
-    packet_sender_->OnPacketDiscarded(*packet);
+  packet_queue_.RemovePacketsForSsrc(ssrc);
 }
 
 bool PacingController::IsProbing() const { return prober_.is_probing(); }
@@ -160,21 +148,6 @@ Timestamp PacingController::CurrentTime() const {
 
 void PacingController::SetProbingEnabled(bool enabled) {
   prober_.SetEnabled(enabled);
-}
-
-void PacingController::AbortProbing(const char* reason) {
-  prober_.AbortProbing(reason);
-  probing_send_failure_ = false;
-}
-
-void PacingController::SetProbeAbortedCallback(
-    std::function<void(int, const char*)> callback) {
-  prober_.SetProbeAbortedCallback(std::move(callback));
-}
-
-void PacingController::SetProbeCompletedCallback(
-    std::function<void(int, int, Timestamp)> callback) {
-  prober_.SetProbeCompletedCallback(std::move(callback));
 }
 
 void PacingController::SetPacingRates(DataRate pacing_rate,
@@ -209,16 +182,10 @@ void PacingController::EnqueuePacket(std::unique_ptr<RtpPacketToSend> packet) {
     // First packet of a keyframe (and no keyframe packets currently in the
     // queue). Flush any pending packets currently in the queue for that stream
     // in order to get the new keyframe out as quickly as possible.
-    RemovePacketsForSsrc(packet->Ssrc());
-    if (auto rtx_ssrc = packet_sender_->GetRtxSsrcForMedia(packet->Ssrc()))
-      RemovePacketsForSsrc(*rtx_ssrc);
-    packet_sender_->OnKeyframeEnqueued(packet->Ssrc(), packet->capture_time());
+    packet_queue_.RemovePacketsForSsrc(packet->Ssrc());
   }
 
   prober_.OnIncomingPacket(DataSize::Bytes(packet->payload_size()));
-  if (prober_.is_probing()) {
-    ClearProbingSendFailure("media_packet_available");
-  }
 
   const Timestamp now = CurrentTime();
   if (packet_queue_.Empty()) {
@@ -259,17 +226,6 @@ void PacingController::SetSendBurstInterval(TimeDelta burst_interval) {
 
 void PacingController::SetAllowProbeWithoutMediaPacket(bool allow) {
   prober_.SetAllowProbeWithoutMediaPacket(allow);
-  if (allow && prober_.is_probing()) {
-    ClearProbingSendFailure("padding_available");
-  }
-}
-
-void PacingController::ClearProbingSendFailure(const char* trigger) {
-  if (!probing_send_failure_) {
-    return;
-  }
-  probing_send_failure_ = false;
-  LOG_INFO("Probe send unblocked: trigger={}", trigger);
 }
 
 TimeDelta PacingController::ExpectedQueueTime() const {
@@ -335,23 +291,17 @@ bool PacingController::ShouldSendKeepalive(Timestamp now) const {
 
 Timestamp PacingController::NextSendTime() const {
   const Timestamp now = CurrentTime();
-  const Timestamp cluster_expiration = prober_.NextClusterExpiration();
-  const auto apply_cluster_expiration =
-      [cluster_expiration](Timestamp send_time) {
-        return std::min(send_time, cluster_expiration);
-      };
   Timestamp next_send_time = Timestamp::PlusInfinity();
 
   if (paused_) {
-    return apply_cluster_expiration(last_send_time_ + kPausedProcessInterval);
+    return last_send_time_ + kPausedProcessInterval;
   }
 
   // If probing is active, that always takes priority.
   if (prober_.is_probing() && !probing_send_failure_) {
     Timestamp probe_time = prober_.NextProbeTime(now);
     if (!probe_time.IsPlusInfinity()) {
-      return apply_cluster_expiration(probe_time.IsMinusInfinity() ? now
-                                                                   : probe_time);
+      return probe_time.IsMinusInfinity() ? now : probe_time;
     }
   }
 
@@ -359,13 +309,12 @@ Timestamp PacingController::NextSendTime() const {
   // is the time at which it was enqueued.
   Timestamp unpaced_send_time = NextUnpacedSendTime();
   if (unpaced_send_time.IsFinite()) {
-    return apply_cluster_expiration(unpaced_send_time);
+    return unpaced_send_time;
   }
 
   if (congested_ || !seen_first_packet_) {
     // We need to at least send keep-alive packets with some interval.
-    return apply_cluster_expiration(last_send_time_ +
-                                    kCongestedPacketInterval);
+    return last_send_time_ + kCongestedPacketInterval;
   }
 
   if (adjusted_media_rate_ > DataRate::Zero() && !packet_queue_.Empty()) {
@@ -404,7 +353,7 @@ Timestamp PacingController::NextSendTime() const {
         std::min(next_send_time, last_send_time_ + kPausedProcessInterval);
   }
 
-  return apply_cluster_expiration(next_send_time);
+  return next_send_time;
 }
 
 void PacingController::ProcessPackets() {
@@ -413,9 +362,6 @@ void PacingController::ProcessPackets() {
         packet_sender->OnBatchComplete();
       });
   const Timestamp now = CurrentTime();
-  if (prober_.RemoveExpiredClusters(now)) {
-    probing_send_failure_ = false;
-  }
   Timestamp target_send_time = now;
   if (ShouldSendKeepalive(now)) {
     DataSize keepalive_data_sent = DataSize::Zero();
@@ -475,7 +421,6 @@ void PacingController::ProcessPackets() {
   int iteration = 0;
   int packets_sent = 0;
   int padding_packets_generated = 0;
-  bool padding_generation_failed = false;
   for (; iteration < circuit_breaker_threshold_; ++iteration) {
     // Fetch packet, so long as queue is not empty or budget is not
     // exhausted.
@@ -503,9 +448,6 @@ void PacingController::ProcessPackets() {
           // Continue loop to send the padding that was just added.
           continue;
         } else {
-          if (is_probing) {
-            padding_generation_failed = true;
-          }
           // Can't generate padding, still update padding budget for next send
           // time.
           UpdatePaddingBudgetWithSentData(padding_to_add);
@@ -582,24 +524,9 @@ void PacingController::ProcessPackets() {
   }
 
   if (is_probing) {
-    const bool send_failure = data_sent == DataSize::Zero();
-    if (send_failure && !probing_send_failure_) {
-      const char* reason = congested_ ? "congested"
-                           : padding_generation_failed
-                               ? "padding_unavailable"
-                               : "no_media_or_padding";
-      LOG_WARN(
-          "Probe cluster send blocked: id={} reason={} target_bitrate_bps={} "
-          "target_bytes={} target_probe_batches={} actual_bytes=0 "
-          "actual_packets=0",
-          pacing_info.probe_cluster_id, reason,
-          pacing_info.send_bitrate.bps(),
-          pacing_info.probe_cluster_min_bytes,
-          pacing_info.probe_cluster_min_probes);
-    }
-    probing_send_failure_ = send_failure;
-    if (!send_failure) {
-      prober_.ProbeSent(CurrentTime(), data_sent, packets_sent);
+    probing_send_failure_ = data_sent == DataSize::Zero();
+    if (!probing_send_failure_) {
+      prober_.ProbeSent(CurrentTime(), data_sent);
     }
   }
 
@@ -637,11 +564,6 @@ DataSize PacingController::PaddingToAdd(DataSize recommended_probe_size,
 std::unique_ptr<RtpPacketToSend> PacingController::GetPendingPacket(
     const PacedPacketInfo& pacing_info, Timestamp target_send_time,
     Timestamp now) {
-  // Retransmissions retain queue priority, but must respect congestion even
-  // when a bandwidth probe is active. Keepalives are handled separately.
-  if (congested_ && NextUnpacedSendTime().IsInfinite()) {
-    return nullptr;
-  }
   const bool is_probe =
       pacing_info.probe_cluster_id != PacedPacketInfo::kNotAProbe;
   // If first packet in probe, insert a small padding packet so we have a
@@ -749,6 +671,13 @@ Timestamp PacingController::NextUnpacedSendTime() const {
         packet_queue_.LeadingPacketEnqueueTime(RtpPacketMediaType::kAudio);
     if (leading_audio_send_time.IsFinite()) {
       return leading_audio_send_time;
+    }
+  }
+  if (fast_retransmissions_) {
+    Timestamp leading_retransmission_send_time =
+        packet_queue_.LeadingPacketEnqueueTimeForRetransmission();
+    if (leading_retransmission_send_time.IsFinite()) {
+      return leading_retransmission_send_time;
     }
   }
   return Timestamp::MinusInfinity();

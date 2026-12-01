@@ -28,10 +28,6 @@ class ThreadBase {
 
   virtual bool Process() = 0;
 
- protected:
-  void RequestProcess(
-      std::chrono::milliseconds delay = std::chrono::milliseconds::zero());
-
  private:
   void Run();
 
@@ -42,8 +38,6 @@ class ThreadBase {
 
   std::condition_variable cv_;
   std::mutex cv_mtx_;
-  using Clock = std::chrono::steady_clock;
-  Clock::time_point requested_at_ = Clock::time_point::max();
 
   std::atomic<bool> running_;
   std::atomic<bool> pause_;

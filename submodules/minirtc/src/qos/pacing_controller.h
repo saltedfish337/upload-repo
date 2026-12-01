@@ -15,7 +15,6 @@
 #include <stdint.h>
 
 #include <array>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -63,9 +62,6 @@ class PacingController {
         uint32_t /* ssrc */) const {
       return std::nullopt;
     }
-    virtual void OnPacketDiscarded(const RtpPacketToSend& /* packet */) {}
-    virtual void OnKeyframeEnqueued(uint32_t /* ssrc */,
-                                   Timestamp /* capture_time */) {}
   };
 
   // If no media or paused, wake up at least every `kPausedProcessIntervalMs` in
@@ -190,10 +186,6 @@ class PacingController {
   // testing. Must be called before any packets are being sent to have an
   // effect.
   void SetProbingEnabled(bool enabled);
-  void AbortProbing(const char* reason);
-  void SetProbeAbortedCallback(std::function<void(int, const char*)> callback);
-  void SetProbeCompletedCallback(
-      std::function<void(int, int, Timestamp)> callback);
 
   // Returns the next time we expect ProcessPackets() to be called.
   Timestamp NextSendTime() const;
@@ -220,7 +212,6 @@ class PacingController {
   void UpdateBudgetWithElapsedTime(TimeDelta delta);
   void UpdateBudgetWithSentData(DataSize size);
   void UpdatePaddingBudgetWithSentData(DataSize size);
-  void ClearProbingSendFailure(const char* trigger);
 
   DataSize PaddingToAdd(DataSize recommended_probe_size,
                         DataSize data_sent) const;
@@ -243,10 +234,11 @@ class PacingController {
   Clock* const clock_;
   PacketSender* const packet_sender_;
 
-  bool drain_large_queues_;
+  const bool drain_large_queues_;
   const bool send_padding_if_silent_;
   const bool pace_audio_;
   const bool ignore_transport_overhead_;
+  const bool fast_retransmissions_;
   const bool keyframe_flushing_;
   DataRate max_rate = DataRate::BitsPerSec(100'000'000);
   DataSize transport_overhead_per_packet_;

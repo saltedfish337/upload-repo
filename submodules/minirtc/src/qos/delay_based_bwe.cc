@@ -36,7 +36,6 @@ constexpr TimeDelta kSendTimeGroupLength = TimeDelta::Millis(5);
 // This ssrc is used to fulfill the current API but will be removed
 // after the API has been changed.
 constexpr uint32_t kFixedSsrc = 0;
-
 }  // namespace
 
 constexpr char BweSeparateAudioPacketsSettings::kKey[];

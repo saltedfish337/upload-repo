@@ -13,35 +13,26 @@
 #include "clock/system_clock.h"
 #include "connection_interface.h"
 #include "ice_transport.h"
-#include "signal_sender.h"
+#include "ws_client.h"
 
 namespace minirtc {
 
-class MiniRtcConnection : public ConnectionInterface {
+class MiniRTCConnection : public ConnectionInterface {
  public:
-  MiniRtcConnection(std::shared_ptr<SystemClock> clock,
-                    std::shared_ptr<SignalSender> ws,
-                    const ConnectionInfo& info,
+  MiniRTCConnection(std::shared_ptr<SystemClock> clock,
+                    std::shared_ptr<WsClient> ws, const ConnectionInfo& info,
                     const MediaStreamIds& media_stream_ids,
                     const ConnectionCallbacks& callbacks);
-  virtual ~MiniRtcConnection();
+  virtual ~MiniRTCConnection();
 
  public:
   int Init() override;
 
   int ReleaseAllIceTransmission() override;
 
-  int SendVideoFrame(const MiniRtcVideoFrame* video_frame,
+  int SendVideoFrame(const XVideoFrame* video_frame,
                      const char* stream_id) override;
-  int RequestVideoKeyFrame(const char* stream_id) override;
-  int RequestAllVideoKeyFrames() override;
-  int UpdateVideoBitrateLimit(int max_bitrate_bps) override;
-  int SetVideoSendPaused(bool paused) override;
-  int SetAudioSendPaused(bool paused) override;
-  int UpdateVideoResolution(int width, int height) override;
-  int UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rate,
-                          MiniRtcVideoDegradationPreference preference) override;
-  int SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
+  int SendAudioFrame(const char* data, size_t size,
                      const char* stream_id) override;
   int SendDataFrame(const char* data, size_t size,
                     const char* stream_id) override;
@@ -51,19 +42,15 @@ class MiniRtcConnection : public ConnectionInterface {
   void ProcessIceWorkMsg(const IceWorkMsg& msg) override;
 
  private:
-  void ApplyRemoteIceCandidate(const IceWorkMsg& msg);
-  void FlushRemoteIceCandidates();
-
  private:
   std::shared_ptr<SystemClock> clock_ = nullptr;
-  std::shared_ptr<SignalSender> ws_ = nullptr;
+  std::shared_ptr<WsClient> ws_ = nullptr;
   ConnectionInfo info_;
   MediaStreamIds media_stream_ids_;
   ConnectionCallbacks callbacks_;
 
   std::shared_ptr<IceTransport> ice_transport_;
-  std::atomic_bool is_ice_transport_ready_{false};
-  std::vector<IceWorkMsg> pending_ice_candidates_;
+  std::atomic_bool is_ice_transport_ready_;
 
   std::function<void(std::string, const std::string&)> on_ice_status_change_;
   void* user_data_;
@@ -72,7 +59,6 @@ class MiniRtcConnection : public ConnectionInterface {
   bool try_rejoin_with_turn_ = false;
   int reconnect_count_ = 0;
 
-  rtp::PAYLOAD_TYPE preferred_video_pt_ = rtp::H264;
   std::vector<int> video_payload_types_ = {rtp::PAYLOAD_TYPE::H264,
                                            rtp::PAYLOAD_TYPE::AV1};
   std::vector<int> audio_payload_types_ = {rtp::PAYLOAD_TYPE::OPUS};
@@ -84,9 +70,11 @@ class MiniRtcConnection : public ConnectionInterface {
   std::string local_transmission_id_ = "";
   std::string remote_transmission_id_ = "";
   std::vector<std::string> user_id_list_;
-  MiniRtcSignalStatus signal_status_ = MiniRtcSignalStatus::MiniRtcSignalClosed;
+  WsStatus ws_status_ = WsStatus::WsClosed;
+  SignalStatus signal_status_ = SignalStatus::SignalClosed;
   std::mutex signal_status_mutex_;
   std::atomic<bool> leave_{false};
+  std::string sdp_without_cands_ = "";
 };
 }  // namespace minirtc
 

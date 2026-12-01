@@ -4,20 +4,17 @@
 
 namespace minirtc {
 
-void SrtpEngine::GlobalInit() {
-  // The libsrtp package serializes and reference-counts global initialization.
-  // Keep one native reference for the process lifetime, independent of Web
-  // connections acquiring and releasing their own reference.
-  static const bool initialized = []() {
-    const auto status = srtp_init();
-    if (status != srtp_err_status_ok) {
-      throw std::runtime_error(
-          std::string("srtp_init failed: ") + ErrToStr(status));
-    }
-    return true;
-  }();
+static std::atomic<bool> g_srtp_inited{false};
 
-  (void)initialized;
+void SrtpEngine::GlobalInit() {
+  bool expected = false;
+  if (g_srtp_inited.compare_exchange_strong(expected, true)) {
+    srtp_err_status_t st = srtp_init();
+    if (st != srtp_err_status_ok) {
+      g_srtp_inited = false;
+      LOG_ERROR("srtp_init failed");
+    }
+  }
 }
 
 std::vector<uint8_t> SrtpEngine::BuildMasterKeyGcm(const uint8_t key16[16],
@@ -80,12 +77,6 @@ const char* SrtpEngine::ErrToStr(srtp_err_status_t e) {
       return "semaphore_err";
     case srtp_err_status_pfkey_err:
       return "pfkey_err";
-    case srtp_err_status_bad_mki:
-      return "bad_mki";
-    case srtp_err_status_pkt_idx_old:
-      return "pkt_idx_old";
-    case srtp_err_status_pkt_idx_adv:
-      return "pkt_idx_adv";
     default:
       return "unknown";
   }
@@ -104,7 +95,9 @@ void SrtpEngine::FillGcmPolicy(srtp_policy_t& pol) {
 }
 
 srtp_t SrtpEngine::CreateSessionInternal(const Params& p) {
-  GlobalInit();
+  if (!g_srtp_inited.load()) {
+    throw std::logic_error("SrtpEngine::GlobalInit must be called first");
+  }
 
   auto mk = BuildMasterKeyGcm(p.key, p.salt);  // 28 bytes
   srtp_policy_t pol;
@@ -119,7 +112,7 @@ srtp_t SrtpEngine::CreateSessionInternal(const Params& p) {
     pol.ssrc.value = p.ssrc;
   }
   pol.key = mk.data();
-  pol.window_size = 1200; // Set the replay window size for SRTP packets
+  pol.window_size = 128;
   pol.allow_repeat_tx = 0;
   pol.enc_xtn_hdr_count = 0;
   pol.next = nullptr;
@@ -160,26 +153,28 @@ SrtpEngine::SrtpSession SrtpEngine::CreateReceiver(const Params& p) {
 
 int SrtpEngine::SrtpSession::protectRtp(uint8_t* buf, int* len) const {
   if (!session_) {
-    return -static_cast<int>(srtp_err_status_no_ctx);
+    return -1;
   }
 
   if (!buf || !len || *len <= 0) {
-    return -static_cast<int>(srtp_err_status_bad_param);
+    return -2;
   }
 
   // Caller must ensure tailroom >= 16 for GCM tag.
-  return -static_cast<int>(srtp_protect(session_, buf, len));
+  srtp_err_status_t st = srtp_protect(session_, buf, len);
+  return (st == srtp_err_status_ok) ? 0 : -3;
 }
 
 int SrtpEngine::SrtpSession::unprotectRtp(uint8_t* buf, int* len) const {
   if (!session_) {
-    return -static_cast<int>(srtp_err_status_no_ctx);
+    return -1;
   }
 
   if (!buf || !len || *len <= 0) {
-    return -static_cast<int>(srtp_err_status_bad_param);
+    return -2;
   }
 
-  return -static_cast<int>(srtp_unprotect(session_, buf, len));
+  srtp_err_status_t st = srtp_unprotect(session_, buf, len);
+  return (st == srtp_err_status_ok) ? 0 : -3;
 }
 }  // namespace minirtc

@@ -1,14 +1,15 @@
 /*
  * @Author: DI JUNKUN
  * @Date: 2025-09-15
- * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
+ * Copyright (c) 2025 by DI JUNKUN, All Rights Reserved.
  */
 
-#ifndef _SRTP_ENGINE_H_
-#define _SRTP_ENGINE_H_
+#ifndef _SRTP_H_
+#define _SRTP_H_
 
 #include <srtp2/srtp.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -48,12 +49,12 @@ class SrtpEngine {
 
     // buf: full RTP packet (header + plaintext payload)
     // len: in/out length. On protect, grows by 16 (GCM tag).
-    // Returns 0 on success, otherwise the negative libsrtp error code.
+    // Returns 0 on success, <0 on failure.
     int protectRtp(uint8_t* buf, int* len) const;
 
     // buf: full SRTP packet (header + ciphertext + tag)
     // len: in/out length. On unprotect, shrinks by 16.
-    // Returns 0 on success, otherwise the negative libsrtp error code.
+    // Returns 0 on success, <0 on failure.
     int unprotectRtp(uint8_t* buf, int* len) const;
 
     bool valid() const { return session_ != nullptr; }
@@ -74,9 +75,7 @@ class SrtpEngine {
     srtp_t session_ = nullptr;
   };
 
-  // Thread-safe global init, also called automatically when creating sessions.
-  // Retains one libsrtp reference for the process lifetime.
-  // Throws std::runtime_error on failure; a later call can retry.
+  // One-time global init. Safe to call multiple times.
   static void GlobalInit();
 
   // Create a sender SrtpSession bound to a specific SSRC.

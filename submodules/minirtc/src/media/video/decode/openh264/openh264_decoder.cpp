@@ -1,41 +1,38 @@
 #include "openh264_decoder.h"
 
 #include <cstring>
-#include <utility>
 
 #include "libyuv.h"
 #include "log.h"
-#if defined(_WIN32) || defined(__linux__)
-#include "native_nv12_frame.h"
-#endif
 
 // #define SAVE_DECODED_NV12_STREAM
 // #define SAVE_RECEIVED_H264_STREAM
 
 namespace minirtc {
 
-OpenH264Decoder::OpenH264Decoder(std::shared_ptr<SystemClock> clock,
-                                 bool native_video_output)
-    : clock_(std::move(clock)),
-      native_video_output_(native_video_output) {
-#if !defined(_WIN32) && !defined(__linux__)
-  native_video_output_ = false;
-#endif
-}
+OpenH264Decoder::OpenH264Decoder(std::shared_ptr<SystemClock> clock)
+    : clock_(clock) {}
 OpenH264Decoder::~OpenH264Decoder() {
   if (openh264_decoder_) {
     openh264_decoder_->Uninitialize();
     WelsDestroyDecoder(openh264_decoder_);
   }
 
+  if (nv12_frame_) {
+    delete[] nv12_frame_;
+  }
+
   if (decoded_frame_) {
     delete decoded_frame_;
+  }
+
+  if (yuv420p_frame_) {
+    delete[] yuv420p_frame_;
   }
 
 #ifdef SAVE_DECODED_NV12_STREAM
   if (file_nv12_) {
     fflush(file_nv12_);
-    fclose(file_nv12_);
     file_nv12_ = nullptr;
   }
 #endif
@@ -43,7 +40,6 @@ OpenH264Decoder::~OpenH264Decoder() {
 #ifdef SAVE_RECEIVED_H264_STREAM
   if (file_h264_) {
     fflush(file_h264_);
-    fclose(file_h264_);
     file_h264_ = nullptr;
   }
 #endif
@@ -106,17 +102,10 @@ int OpenH264Decoder::Init() {
     return -1;
   }
 
-  if (!decoded_frame_ && !native_video_output_) {
+  if (!decoded_frame_) {
     decoded_frame_ = new DecodedFrame(frame_width_ * frame_height_ * 3 / 2,
                                       frame_width_, frame_height_);
   }
-
-#if defined(_WIN32) || defined(__linux__)
-  if (native_video_output_) {
-    native_frame_pool_ = NativeNv12FramePool::Create();
-    LOG_INFO("OpenH264 pooled native NV12 output enabled");
-  }
-#endif
 
   return 0;
 }
@@ -132,108 +121,78 @@ int OpenH264Decoder::Decode(
   size_t size = received_frame->Size();
 
   if (data == nullptr) {
-    return -1;
+    LOG_WARN("data is nullptr!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
   }
 
 #ifdef SAVE_RECEIVED_H264_STREAM
-  if (file_h264_) {
-    fwrite((unsigned char*)data, 1, size, file_h264_);
-  }
+  fwrite((unsigned char*)data, 1, size, file_h264_);
 #endif
 
-  color_parser_.ParseColorInfo(data, size);
+  if (size > 4 && (*(data + 4) & 0x1f) == 0x07) {
+    // Key frame received
+  }
 
   SBufferInfo sDstBufInfo;
   memset(&sDstBufInfo, 0, sizeof(SBufferInfo));
 
-  DECODING_STATE decode_state = openh264_decoder_->DecodeFrameNoDelay(
+  DECODING_STATE ret = openh264_decoder_->DecodeFrameNoDelay(
       data, (int)size, yuv420p_planes_, &sDstBufInfo);
-  if (decode_state != 0) {
-    LOG_ERROR("Failed to decode frame, error code: {}", (int)decode_state);
+  if (ret != 0) {
+    LOG_ERROR("Failed to decode frame, error code: {}", (int)ret);
     return -1;
   }
 
-  if (sDstBufInfo.iBufferStatus == 1) {
-    frame_width_ = sDstBufInfo.UsrData.sSystemBuffer.iWidth;
-    frame_height_ = sDstBufInfo.UsrData.sSystemBuffer.iHeight;
-    frame_size_ = (size_t)frame_width_ * (size_t)frame_height_ * 3 / 2;
-    if (!native_video_output_) {
-      yuv420p_frame_.resize(frame_size_);
-      nv12_frame_.resize(frame_size_);
-    }
+  frame_width_ = sDstBufInfo.UsrData.sSystemBuffer.iWidth;
+  frame_height_ = sDstBufInfo.UsrData.sSystemBuffer.iHeight;
+  yuv420p_frame_size_ = frame_width_ * frame_height_ * 3 / 2;
+  nv12_frame_size_ = frame_width_ * frame_height_ * 3 / 2;
 
+  if (!yuv420p_frame_) {
+    yuv420p_frame_capacity_ = yuv420p_frame_size_;
+    yuv420p_frame_ = new unsigned char[yuv420p_frame_capacity_];
+  }
+
+  if (yuv420p_frame_capacity_ < yuv420p_frame_size_) {
+    yuv420p_frame_capacity_ = yuv420p_frame_size_;
+    delete[] yuv420p_frame_;
+    yuv420p_frame_ = new unsigned char[yuv420p_frame_capacity_];
+  }
+
+  if (!nv12_frame_) {
+    nv12_frame_capacity_ = yuv420p_frame_size_;
+    nv12_frame_ = new unsigned char[nv12_frame_capacity_];
+  }
+
+  if (nv12_frame_capacity_ < yuv420p_frame_size_) {
+    nv12_frame_capacity_ = yuv420p_frame_size_;
+    delete[] nv12_frame_;
+    nv12_frame_ = new unsigned char[nv12_frame_capacity_];
+  }
+
+  if (sDstBufInfo.iBufferStatus == 1) {
     if (on_receive_decoded_frame) {
       int stride_y = sDstBufInfo.UsrData.sSystemBuffer.iStride[0];
       int stride_u = sDstBufInfo.UsrData.sSystemBuffer.iStride[1];
-      int stride_v = stride_u;
-
-#if defined(_WIN32) || defined(__linux__)
-      if (native_video_output_) {
-        auto* native_frame = native_frame_pool_
-                                 ? native_frame_pool_->Acquire(frame_width_,
-                                                               frame_height_)
-                                 : nullptr;
-        if (!native_frame) {
-          LOG_ERROR("Failed to acquire pooled OpenH264 NV12 frame");
-          return -1;
-        }
-        const int conversion_result = libyuv::I420ToNV12(
-            yuv420p_planes_[0], stride_y, yuv420p_planes_[1], stride_u,
-            yuv420p_planes_[2], stride_v, native_frame->YPlane(),
-            frame_width_, native_frame->UvPlane(), frame_width_, frame_width_,
-            frame_height_);
-        if (conversion_result != 0) {
-          native_frame->Release();
-          LOG_ERROR("OpenH264 I420 to pooled NV12 conversion failed, ret {}",
-                    conversion_result);
-          return -1;
-        }
-
-        color_parser_.Color().Normalize(native_frame->YPlane(), frame_width_, frame_height_);
-        DecodedFrame native_decoded_frame;
-        native_decoded_frame.SetSize(native_frame->Size());
-        native_decoded_frame.SetWidth(frame_width_);
-        native_decoded_frame.SetHeight(frame_height_);
-        native_decoded_frame.SetDecodedWidth(frame_width_);
-        native_decoded_frame.SetDecodedHeight(frame_height_);
-        native_decoded_frame.SetReceivedTimestamp(
-            received_frame->ReceivedTimestamp());
-        native_decoded_frame.SetCapturedTimestamp(
-            received_frame->CapturedTimestamp());
-        native_decoded_frame.SetDecodedTimestamp(clock_->CurrentTime());
-        native_decoded_frame.SetNativeFrame(native_frame->Descriptor());
-#ifdef SAVE_DECODED_NV12_STREAM
-        if (file_nv12_) {
-          fwrite(native_frame->Data(), 1, native_frame->Size(), file_nv12_);
-        }
-#endif
-        on_receive_decoded_frame(&native_decoded_frame);
-        native_frame->Release();
-        return 0;
-      }
-#endif
+      int stride_v = sDstBufInfo.UsrData.sSystemBuffer.iStride[1];
 
       libyuv::I420Copy(
           yuv420p_planes_[0], stride_y, yuv420p_planes_[1], stride_u,
-          yuv420p_planes_[2], stride_v, yuv420p_frame_.data(), frame_width_,
-          yuv420p_frame_.data() + frame_width_ * frame_height_,
-          frame_width_ / 2,
-          yuv420p_frame_.data() + frame_width_ * frame_height_ * 5 / 4,
+          yuv420p_planes_[2], stride_v, yuv420p_frame_, frame_width_,
+          yuv420p_frame_ + frame_width_ * frame_height_, frame_width_ / 2,
+          yuv420p_frame_ + frame_width_ * frame_height_ * 5 / 4,
           frame_width_ / 2, frame_width_, frame_height_);
 
-      libyuv::I420ToNV12(
-          yuv420p_frame_.data(), frame_width_,
-          yuv420p_frame_.data() + frame_width_ * frame_height_,
-          frame_width_ / 2,
-          yuv420p_frame_.data() + frame_width_ * frame_height_ * 5 / 4,
-          frame_width_ / 2, nv12_frame_.data(), frame_width_,
-          nv12_frame_.data() + frame_width_ * frame_height_, frame_width_,
-          frame_width_, frame_height_);
+      libyuv::I420ToNV12(yuv420p_frame_, frame_width_,
+                         yuv420p_frame_ + frame_width_ * frame_height_,
+                         frame_width_ / 2,
+                         yuv420p_frame_ + frame_width_ * frame_height_ * 5 / 4,
+                         frame_width_ / 2, nv12_frame_, frame_width_,
+                         nv12_frame_ + frame_width_ * frame_height_,
+                         frame_width_, frame_width_, frame_height_);
 
-      color_parser_.Color().Normalize(nv12_frame_.data(), frame_width_, frame_height_);
-      decoded_frame_->UpdateBuffer(nv12_frame_.data(), frame_size_);
-      decoded_frame_->SetWidth(frame_width_);
-      decoded_frame_->SetHeight(frame_height_);
+      decoded_frame_->UpdateBuffer(nv12_frame_, nv12_frame_capacity_);
+      decoded_frame_->SetWidth(received_frame->Width());
+      decoded_frame_->SetHeight(received_frame->Height());
       decoded_frame_->SetDecodedWidth(frame_width_);
       decoded_frame_->SetDecodedHeight(frame_height_);
       decoded_frame_->SetReceivedTimestamp(received_frame->ReceivedTimestamp());
@@ -241,10 +200,8 @@ int OpenH264Decoder::Decode(
       decoded_frame_->SetDecodedTimestamp(clock_->CurrentTime());
 
 #ifdef SAVE_DECODED_NV12_STREAM
-      if (file_nv12_) {
-        fwrite((unsigned char*)decoded_frame_->Buffer(), 1,
-               decoded_frame_->Size(), file_nv12_);
-      }
+      fwrite((unsigned char*)decoded_frame_->Buffer(), 1,
+             decoded_frame_->Size(), file_nv12_);
 #endif
       on_receive_decoded_frame(decoded_frame_);
     }

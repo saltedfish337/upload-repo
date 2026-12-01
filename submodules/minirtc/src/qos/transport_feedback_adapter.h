@@ -13,7 +13,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <map>
 #include <optional>
 #include <tuple>
@@ -27,7 +26,6 @@
 #include "rtc_base/network_route.h"
 #include "rtc_base/numerics/sequence_number_unwrapper.h"
 #include "rtp_packet_to_send.h"
-#include "fec_adaptation_controller.h"
 
 namespace minirtc {
 namespace webrtc {
@@ -45,7 +43,6 @@ struct PacketFeedback {
   // The network route that this packet is associated with.
   rtc::NetworkRoute network_route;
 
-  bool reported_lost = false;
   uint32_t ssrc = 0;
   uint16_t rtp_sequence_number = 0;
 };
@@ -73,13 +70,9 @@ class TransportFeedbackAdapter {
  public:
   TransportFeedbackAdapter();
 
-  int64_t AddPacket(const RtpPacketToSend& packet,
+  void AddPacket(const RtpPacketToSend& packet,
                  const PacedPacketInfo& pacing_info, size_t overhead_bytes,
                  Timestamp creation_time);
-
-  // Removes a packet registered before the transport reported a send failure.
-  // Returns true when a matching history entry was removed.
-  bool RemovePacket(const RtpPacketToSend& packet);
 
   std::optional<SentPacket> ProcessSentPacket(
       const rtc::SentPacket& sent_packet);
@@ -88,19 +81,13 @@ class TransportFeedbackAdapter {
       const rtcp::CongestionControlFeedback& feedback,
       Timestamp feedback_receive_time);
 
-  // Each call denotes a newly selected ICE pair, including direct -> direct.
-  uint64_t SetNetworkRoute(const rtc::NetworkRoute& network_route);
+  void SetNetworkRoute(const rtc::NetworkRoute& network_route);
 
   DataSize GetOutstandingData() const;
 
-  void CommitFecSend(int64_t id) { fec_feedback_.Commit(id); }
-  void RemoveFecSend(int64_t id) { fec_feedback_.Remove(id); }
-  std::map<uint32_t, FecFeedbackSnapshot> FecFeedback(int64_t now_ms, int64_t rtt_ms) {
-    return fec_feedback_.Snapshot(now_ms, rtt_ms);
-  }
-  void ResetFecFeedback() { fec_feedback_.Reset(); }
-
  private:
+  enum class SendTimeHistoryStatus { kNotAdded, kOk, kDuplicate };
+
   struct SsrcAndRtpSequencenumber {
     uint32_t ssrc;
     uint16_t rtp_sequence_number;
@@ -111,12 +98,6 @@ class TransportFeedbackAdapter {
     }
   };
 
-  struct RecentlyAcknowledgedPacket {
-    SsrcAndRtpSequencenumber key;
-    Timestamp acknowledgment_time = Timestamp::MinusInfinity();
-    uint64_t generation = 0;
-  };
-
   std::optional<PacketFeedback> RetrievePacketFeedback(
       int64_t transport_seq_num, bool received);
   std::optional<PacketFeedback> RetrievePacketFeedback(
@@ -124,11 +105,6 @@ class TransportFeedbackAdapter {
   std::optional<TransportPacketsFeedback> ToTransportFeedback(
       std::vector<PacketResult> packet_results, Timestamp feedback_receive_time,
       bool supports_ecn);
-  void PruneRecentlyAcknowledgedPackets(Timestamp now);
-  void RememberAcknowledgedPacket(const SsrcAndRtpSequencenumber& key,
-                                  Timestamp acknowledgment_time);
-  bool WasRecentlyAcknowledged(
-      const SsrcAndRtpSequencenumber& key) const;
 
   DataSize pending_untracked_size_ = DataSize::Zero();
   Timestamp last_send_time_ = Timestamp::MinusInfinity();
@@ -140,7 +116,6 @@ class TransportFeedbackAdapter {
   int64_t last_ack_seq_num_ = -1;
   InFlightBytesTracker in_flight_;
   rtc::NetworkRoute network_route_;
-  uint64_t route_id_ = 0;
 
   Timestamp current_offset_ = Timestamp::MinusInfinity();
 
@@ -154,16 +129,6 @@ class TransportFeedbackAdapter {
   std::map<SsrcAndRtpSequencenumber, int64_t /*transport_sequence_number*/>
       rtp_to_transport_sequence_number_;
   std::map<int64_t, PacketFeedback> history_;
-
-  // RFC 8888 feedback can overlap when packets are reordered. Keep a bounded
-  // record of packets already acknowledged so repeated feedback is not
-  // mistaken for an expired or missing send-time history entry.
-  std::map<SsrcAndRtpSequencenumber, uint64_t /*generation*/>
-      recently_acknowledged_packets_;
-  std::deque<RecentlyAcknowledgedPacket>
-      recently_acknowledged_packets_in_order_;
-  uint64_t acknowledgment_generation_ = 0;
-  FecFeedbackTracker fec_feedback_;
 };
 
 }  // namespace webrtc

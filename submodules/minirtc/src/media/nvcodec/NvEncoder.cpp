@@ -200,8 +200,7 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS *pEncoderParams) {
   }
 
   if (pEncoderParams->encodeGUID != NV_ENC_CODEC_H264_GUID &&
-      pEncoderParams->encodeGUID != NV_ENC_CODEC_HEVC_GUID &&
-      pEncoderParams->encodeGUID != NV_ENC_CODEC_AV1_GUID) {
+      pEncoderParams->encodeGUID != NV_ENC_CODEC_HEVC_GUID) {
     NVENC_THROW_ERROR("Invalid codec guid", NV_ENC_ERR_INVALID_PARAM);
   }
 
@@ -382,12 +381,8 @@ void NvEncoder::MapResources(uint32_t bfrIdx) {
 }
 
 void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket,
-                            NV_ENC_PIC_PARAMS *pPicParams,
-                            std::vector<uint32_t> *vPacketQp) {
+                            NV_ENC_PIC_PARAMS *pPicParams) {
   vPacket.clear();
-  if (vPacketQp) {
-    vPacketQp->clear();
-  }
   if (!IsHWEncoderInitialized()) {
     NVENC_THROW_ERROR("Encoder device not found", NV_ENC_ERR_NO_ENCODE_DEVICE);
   }
@@ -401,7 +396,7 @@ void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket,
 
   if (nvStatus == NV_ENC_SUCCESS || nvStatus == NV_ENC_ERR_NEED_MORE_INPUT) {
     m_iToSend++;
-    GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, true, vPacketQp);
+    GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, true);
   } else {
     NVENC_THROW_ERROR("nvEncEncodePicture API failed", nvStatus);
   }
@@ -491,9 +486,8 @@ void NvEncoder::EndEncode(std::vector<std::vector<uint8_t>> &vPacket) {
 }
 
 void NvEncoder::GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR> &vOutputBuffer,
-                                  std::vector<std::vector<uint8_t>> &vPacket,
-                                  bool bOutputDelay,
-                                  std::vector<uint32_t> *vPacketQp) {
+                                 std::vector<std::vector<uint8_t>> &vPacket,
+                                 bool bOutputDelay) {
   unsigned i = 0;
   int iEnd = bOutputDelay ? m_iToSend - m_nOutputDelay : m_iToSend;
   for (; m_iGot < iEnd; m_iGot++) {
@@ -502,7 +496,6 @@ void NvEncoder::GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR> &vOutputBuffer,
     lockBitstreamData.outputBitstream =
         vOutputBuffer[m_iGot % m_nEncoderBuffer];
     lockBitstreamData.doNotWait = false;
-    lockBitstreamData.getRCStats = 1;
     NVENC_API_CALL(m_nvenc.nvEncLockBitstream(m_hEncoder, &lockBitstreamData));
 
     uint8_t *pData = (uint8_t *)lockBitstreamData.bitstreamBufferPtr;
@@ -512,9 +505,6 @@ void NvEncoder::GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR> &vOutputBuffer,
     vPacket[i].clear();
     vPacket[i].insert(vPacket[i].end(), &pData[0],
                       &pData[lockBitstreamData.bitstreamSizeInBytes]);
-    if (vPacketQp) {
-      vPacketQp->push_back(lockBitstreamData.frameAvgQP);
-    }
     i++;
 
     NVENC_API_CALL(m_nvenc.nvEncUnlockBitstream(
@@ -558,7 +548,8 @@ bool NvEncoder::Reconfigure(
 NV_ENC_REGISTERED_PTR NvEncoder::RegisterResource(
     void *pBuffer, NV_ENC_INPUT_RESOURCE_TYPE eResourceType, int width,
     int height, int pitch, NV_ENC_BUFFER_FORMAT bufferFormat,
-    NV_ENC_BUFFER_USAGE bufferUsage, NV_ENC_FENCE_POINT_D3D12 *pInputFencePoint) {
+    NV_ENC_BUFFER_USAGE bufferUsage, NV_ENC_FENCE_POINT_D3D12 *pInputFencePoint,
+    NV_ENC_FENCE_POINT_D3D12 *pOutputFencePoint) {
   NV_ENC_REGISTER_RESOURCE registerResource = {NV_ENC_REGISTER_RESOURCE_VER};
   registerResource.resourceType = eResourceType;
   registerResource.resourceToRegister = pBuffer;
@@ -568,6 +559,7 @@ NV_ENC_REGISTERED_PTR NvEncoder::RegisterResource(
   registerResource.bufferFormat = bufferFormat;
   registerResource.bufferUsage = bufferUsage;
   registerResource.pInputFencePoint = pInputFencePoint;
+  registerResource.pOutputFencePoint = pOutputFencePoint;
   NVENC_API_CALL(m_nvenc.nvEncRegisterResource(m_hEncoder, &registerResource));
 
   return registerResource.registeredResource;
@@ -668,10 +660,14 @@ void NvEncoder::WaitForCompletionEvent(int iEvent) {
   if (0U == sInitializeParams.enableEncodeAsync) {
     return;
   }
-  // Do not enter blocking nvEncLockBitstream after a timeout/device reset.
-  if (WaitForSingleObject(m_vpCompletionEvent[iEvent], 20000) != WAIT_OBJECT_0) {
-    NVENC_THROW_ERROR("NVENC completion event did not signal", NV_ENC_ERR_GENERIC);
+#ifdef DEBUG
+  WaitForSingleObject(m_vpCompletionEvent[iEvent], INFINITE);
+#else
+  // wait for 20s which is infinite on terms of gpu time
+  if (WaitForSingleObject(m_vpCompletionEvent[iEvent], 20000) == WAIT_FAILED) {
+    NVENC_THROW_ERROR("Failed to encode frame", NV_ENC_ERR_GENERIC);
   }
+#endif
 #endif
 }
 
@@ -826,35 +822,15 @@ uint32_t NvEncoder::GetChromaWidthInBytes(
   }
 }
 
-bool NvEncoder::SupportsCodec(GUID codec, NV_ENC_BUFFER_FORMAT format) {
-  uint32_t count = 0;
-  NVENC_API_CALL(m_nvenc.nvEncGetEncodeGUIDCount(m_hEncoder, &count));
-  if (!count) return false;
-  std::vector<GUID> codecs(count);
-  NVENC_API_CALL(m_nvenc.nvEncGetEncodeGUIDs(m_hEncoder, codecs.data(), codecs.size(), &count));
-  bool supported = false;
-  for (size_t i = 0; i < count; ++i) supported |= codecs[i] == codec;
-  if (!supported) return false;
-
-  NVENC_API_CALL(m_nvenc.nvEncGetInputFormatCount(m_hEncoder, codec, &count));
-  if (!count) return false;
-  std::vector<NV_ENC_BUFFER_FORMAT> formats(count);
-  NVENC_API_CALL(m_nvenc.nvEncGetInputFormats(m_hEncoder, codec, formats.data(), count, &count));
-  for (size_t i = 0; i < count; ++i)
-    if (formats[i] == format) return true;
-  return false;
-}
-
 int NvEncoder::GetCapabilityValue(GUID guidCodec, NV_ENC_CAPS capsToQuery) {
   if (!m_hEncoder) {
     return 0;
   }
   NV_ENC_CAPS_PARAM capsParam = {NV_ENC_CAPS_PARAM_VER};
   capsParam.capsToQuery = capsToQuery;
-  int value = 0;
-  NVENCSTATUS status = m_nvenc.nvEncGetEncodeCaps(m_hEncoder, guidCodec,
-                                                  &capsParam, &value);
-  return status == NV_ENC_SUCCESS ? value : 0;
+  int v;
+  m_nvenc.nvEncGetEncodeCaps(m_hEncoder, guidCodec, &capsParam, &v);
+  return v;
 }
 
 int NvEncoder::GetFrameSize() const {

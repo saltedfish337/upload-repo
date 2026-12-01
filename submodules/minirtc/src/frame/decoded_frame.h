@@ -8,7 +8,6 @@
 #define _DECODED_FRAME_H_
 
 #include "video_frame.h"
-#include "minirtc.h"
 
 namespace minirtc {
 
@@ -53,19 +52,12 @@ class DecodedFrame : public VideoFrame {
     decoded_height_ = decoded_height;
   }
 
-  const MiniRtcNativeVideoFrame* NativeFrame() const { return native_frame_; }
-
-  void SetNativeFrame(const MiniRtcNativeVideoFrame* native_frame) {
-    native_frame_ = native_frame;
-  }
-
  private:
   int64_t received_timestamp_us_ = 0;
   int64_t captured_timestamp_us_ = 0;
   int64_t decoded_timestamp_us_ = 0;
   uint32_t decoded_width_ = 0;
   uint32_t decoded_height_ = 0;
-  const MiniRtcNativeVideoFrame* native_frame_ = nullptr;
 };
 }  // namespace minirtc
 

@@ -1,15 +1,7 @@
-/*
- * @Author: DI JUNKUN
- * @Date: 2026-09-03
- * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
- */
-
 #ifndef _NVIDIA_VIDEO_DECODER_H_
 #define _NVIDIA_VIDEO_DECODER_H_
 
-#include <atomic>
 #include <functional>
-#include <memory>
 
 #include "NvDecoder.h"
 #include "media_codec.h"
@@ -18,13 +10,9 @@
 
 namespace minirtc {
 
-struct NvidiaVideoDecoderState;
-
 class NvidiaVideoDecoder : public MediaCodec {
  public:
-  NvidiaVideoDecoder(std::shared_ptr<SystemClock> clock,
-                     bool native_video_output = false,
-                     VideoCodecType codec = VideoCodecType::H264);
+  NvidiaVideoDecoder(std::shared_ptr<SystemClock> clock);
   virtual ~NvidiaVideoDecoder();
 
  public:
@@ -34,21 +22,12 @@ class NvidiaVideoDecoder : public MediaCodec {
              std::function<void(const DecodedFrame*)> on_receive_decoded_frame)
       override;
 
-  std::string GetDecoderName() const override {
-    if (using_software_decoder_.load(std::memory_order_acquire))
-      return software_decoder_->GetDecoderName();
-    if (codec_ == VideoCodecType::AV1) return "NVDEC (AV1)";
-    if (codec_ == VideoCodecType::H265) return "NVDEC (H.265)";
-    return "NVDEC (H.264)";
-  }
+  std::string GetDecoderName() const override { return "NvidiaH264"; }
 
  private:
   std::shared_ptr<SystemClock> clock_ = nullptr;
-  VideoCodecType codec_;
-  bool native_video_output_ = false;
-  std::shared_ptr<NvidiaVideoDecoderState> state_;
-  std::unique_ptr<MediaCodec> software_decoder_;
-  std::atomic<bool> using_software_decoder_{false};
+  NvDecoder* decoder_ = nullptr;
+  CUcontext cuda_context_ = NULL;
   CUdevice cuda_device_ = 0;
   DecodedFrame* decoded_frame_ = nullptr;
   bool get_first_keyframe_ = false;

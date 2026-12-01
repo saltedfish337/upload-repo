@@ -44,48 +44,17 @@ void BitrateProber::SetEnabled(bool enable) {
   if (enable) {
     if (probing_state_ == ProbingState::kDisabled) {
       probing_state_ = ProbingState::kInactive;
-      LOG_DEBUG("Bandwidth probing enabled, set to inactive");
+      LOG_INFO("Bandwidth probing enabled, set to inactive");
     }
   } else {
     probing_state_ = ProbingState::kDisabled;
-    LOG_DEBUG("Bandwidth probing disabled");
+    LOG_INFO("Bandwidth probing disabled");
   }
 }
 
 void BitrateProber::SetAllowProbeWithoutMediaPacket(bool allow) {
   config_.allow_start_probing_immediately = allow;
   MaybeSetActiveState(/*packet_size=*/DataSize::Zero());
-}
-
-void BitrateProber::SetProbeCompletedCallback(
-    std::function<void(int, int, Timestamp)> callback) {
-  probe_completed_callback_ = std::move(callback);
-}
-
-void BitrateProber::AbortProbing(const char* reason) {
-  while (!clusters_.empty()) {
-    const ProbeCluster& cluster = clusters_.front();
-    LOG_DEBUG(
-        "Probe cluster aborted: id={} reason={} actual_bytes={} "
-        "actual_packets={} actual_probe_batches={} target_bytes={} "
-        "target_probe_batches={}",
-        cluster.pace_info.probe_cluster_id, reason, cluster.sent_bytes,
-        cluster.sent_packets, cluster.sent_probes,
-        cluster.pace_info.probe_cluster_min_bytes,
-        cluster.pace_info.probe_cluster_min_probes);
-    if (probe_aborted_callback_)
-      probe_aborted_callback_(cluster.pace_info.probe_cluster_id, reason);
-    clusters_.pop();
-  }
-  next_probe_time_ = Timestamp::PlusInfinity();
-  if (probing_state_ != ProbingState::kDisabled) {
-    probing_state_ = ProbingState::kInactive;
-  }
-}
-
-void BitrateProber::SetProbeAbortedCallback(
-    std::function<void(int, const char*)> callback) {
-  probe_aborted_callback_ = std::move(callback);
 }
 
 void BitrateProber::MaybeSetActiveState(DataSize packet_size) {
@@ -124,20 +93,10 @@ void BitrateProber::OnIncomingPacket(DataSize packet_size) {
 
 void BitrateProber::CreateProbeCluster(
     const ProbeClusterConfig& cluster_config) {
-  RemoveExpiredClusters(cluster_config.at_time);
   while (!clusters_.empty() &&
-         clusters_.size() >= kMaxPendingProbeClusters) {
-    const ProbeCluster& cluster = clusters_.front();
-    LOG_WARN(
-        "Probe cluster discarded: id={} reason=pending_queue_limit "
-        "actual_bytes={} "
-        "actual_packets={} target_bytes={} target_probe_batches={}",
-        cluster.pace_info.probe_cluster_id, cluster.sent_bytes,
-        cluster.sent_packets, cluster.pace_info.probe_cluster_min_bytes,
-        cluster.pace_info.probe_cluster_min_probes);
-    if (probe_aborted_callback_)
-      probe_aborted_callback_(cluster.pace_info.probe_cluster_id,
-                              "pending_queue_limit");
+         (cluster_config.at_time - clusters_.front().requested_at >
+              kProbeClusterTimeout ||
+          clusters_.size() > kMaxPendingProbeClusters)) {
     clusters_.pop();
   }
 
@@ -153,62 +112,7 @@ void BitrateProber::CreateProbeCluster(
   cluster.pace_info.probe_cluster_id = cluster_config.id;
   clusters_.push(cluster);
 
-  LOG_DEBUG(
-      "Probe cluster queued: id={} target_bitrate_bps={} target_bytes={} "
-      "target_probe_batches={} min_probe_delta_ms={} "
-      "allow_without_media={}",
-      cluster_config.id, cluster_config.target_data_rate.bps(),
-      cluster.pace_info.probe_cluster_min_bytes,
-      cluster.pace_info.probe_cluster_min_probes,
-      cluster.min_probe_delta.ms(),
-      config_.allow_start_probing_immediately ? "true" : "false");
-
   MaybeSetActiveState(/*packet_size=*/DataSize::Zero());
-}
-
-bool BitrateProber::RemoveExpiredClusters(Timestamp now) {
-  bool removed_cluster = false;
-  while (!clusters_.empty() &&
-         now - clusters_.front().requested_at >= kProbeClusterTimeout) {
-    const ProbeCluster& cluster = clusters_.front();
-    const char* reason = probing_state_ == ProbingState::kActive
-                             ? "send_timeout"
-                             : "pending_timeout";
-    LOG_WARN(
-        "Probe cluster aborted: id={} reason={} actual_bytes={} "
-        "actual_packets={} actual_probe_batches={} target_bytes={} "
-        "target_probe_batches={} age_ms={}",
-        cluster.pace_info.probe_cluster_id, reason, cluster.sent_bytes,
-        cluster.sent_packets, cluster.sent_probes,
-        cluster.pace_info.probe_cluster_min_bytes,
-        cluster.pace_info.probe_cluster_min_probes,
-        (now - cluster.requested_at).ms());
-    if (probe_aborted_callback_)
-      probe_aborted_callback_(cluster.pace_info.probe_cluster_id, reason);
-    clusters_.pop();
-    removed_cluster = true;
-  }
-
-  if (!removed_cluster) {
-    return false;
-  }
-
-  if (clusters_.empty()) {
-    next_probe_time_ = Timestamp::PlusInfinity();
-    if (probing_state_ != ProbingState::kDisabled) {
-      probing_state_ = ProbingState::kInactive;
-    }
-  } else if (probing_state_ == ProbingState::kActive) {
-    next_probe_time_ = Timestamp::MinusInfinity();
-  }
-  return true;
-}
-
-Timestamp BitrateProber::NextClusterExpiration() const {
-  if (clusters_.empty()) {
-    return Timestamp::PlusInfinity();
-  }
-  return clusters_.front().requested_at + kProbeClusterTimeout;
 }
 
 Timestamp BitrateProber::NextProbeTime(Timestamp /* now */) const {
@@ -225,23 +129,12 @@ std::optional<PacedPacketInfo> BitrateProber::CurrentCluster(Timestamp now) {
     return std::nullopt;
   }
 
-  const TimeDelta allowed_probe_delay =
-      std::max(config_.max_probe_delay,
-               clusters_.front().min_probe_delta * 2);
   if (next_probe_time_.IsFinite() &&
-      now - next_probe_time_ > allowed_probe_delay) {
-    const ProbeCluster& cluster = clusters_.front();
+      now - next_probe_time_ > config_.max_probe_delay) {
     LOG_WARN(
-        "Probe cluster aborted: id={} reason=schedule_delay delay_ms={} "
-        "actual_bytes={} actual_packets={} actual_probe_batches={} "
-        "target_bytes={} target_probe_batches={}",
-        cluster.pace_info.probe_cluster_id,
-        (now - next_probe_time_).ms(), cluster.sent_bytes,
-        cluster.sent_packets, cluster.sent_probes,
-        cluster.pace_info.probe_cluster_min_bytes,
-        cluster.pace_info.probe_cluster_min_probes);
-    if (probe_aborted_callback_)
-      probe_aborted_callback_(cluster.pace_info.probe_cluster_id, "schedule_delay");
+        "Probe delay too high (next_ms:{}, now_ms: {}), discarding probe "
+        "cluster.",
+        next_probe_time_.ms(), now.ms());
     clusters_.pop();
     if (clusters_.empty()) {
       probing_state_ = ProbingState::kInactive;
@@ -262,39 +155,17 @@ DataSize BitrateProber::RecommendedMinProbeSize() const {
   return send_rate * clusters_.front().min_probe_delta;
 }
 
-void BitrateProber::ProbeSent(Timestamp now, DataSize size, int packet_count) {
+void BitrateProber::ProbeSent(Timestamp now, DataSize size) {
   if (!clusters_.empty()) {
     ProbeCluster* cluster = &clusters_.front();
     if (cluster->sent_probes == 0) {
       cluster->started_at = now;
     }
     cluster->sent_bytes += size.bytes<int>();
-    cluster->sent_packets += packet_count;
     cluster->sent_probes += 1;
-    // Keep the target-rate schedule when the task runs on time. If the task
-    // wakes late, rebase by one probe interval instead of immediately sending
-    // catch-up batches; catch-up bursts distort the receive-rate sample and
-    // can make the following task miss its deadline again.
-    next_probe_time_ =
-        std::max(CalculateNextProbeTime(*cluster), now + cluster->min_probe_delta);
+    next_probe_time_ = CalculateNextProbeTime(*cluster);
     if (cluster->sent_bytes >= cluster->pace_info.probe_cluster_min_bytes &&
         cluster->sent_probes >= cluster->pace_info.probe_cluster_min_probes) {
-      LOG_DEBUG(
-          "Probe cluster sent: id={} actual_bitrate_bps={} actual_bytes={} "
-          "actual_packets={} actual_probe_batches={} target_bitrate_bps={} "
-          "target_bytes={} target_probe_batches={} duration_ms={}",
-          cluster->pace_info.probe_cluster_id,
-          (DataSize::Bytes(cluster->sent_bytes) /
-           std::max(now - cluster->started_at, TimeDelta::Micros(1)))
-              .bps(),
-          cluster->sent_bytes, cluster->sent_packets, cluster->sent_probes,
-          cluster->pace_info.send_bitrate.bps(),
-          cluster->pace_info.probe_cluster_min_bytes,
-          cluster->pace_info.probe_cluster_min_probes,
-          (now - cluster->started_at).ms());
-      if (probe_completed_callback_)
-        probe_completed_callback_(cluster->pace_info.probe_cluster_id,
-                                  cluster->sent_packets, now);
       clusters_.pop();
     }
     if (clusters_.empty()) {

@@ -13,25 +13,16 @@
 #include <openssl/x509.h>
 
 #include <atomic>
-#include <condition_variable>
 #include <cstring>
-#include <functional>
 #include <iostream>
 #include <mutex>
 #include <queue>
 #include <thread>
 #include <vector>
 
-#include "direct_ice_policy.h"
-#include "dtls_handshake_timer.h"
+#include "gio/gnetworking.h"
 #include "glib.h"
-#include "ice_server_config.h"
-#include "minirtc.h"
-#include "nat_traversal.h"
 #include "nice/agent.h"
-#include "punch_config.h"
-#include "punch_protocol.h"
-#include "punch_runtime.h"
 
 namespace minirtc {
 
@@ -52,8 +43,9 @@ using nice_cb_state_changed_t = void (*)(NiceAgent* agent, guint stream_id,
                                          guint component_id,
                                          NiceComponentState state,
                                          gpointer data);
-using nice_cb_new_candidate_t = void (*)(NiceAgent* agent,
-                                         NiceCandidate* candidate, gpointer data);
+using nice_cb_new_candidate_t = void (*)(NiceAgent* agent, guint stream_id,
+                                         guint component_id, gchar* foundation,
+                                         gpointer data);
 using nice_cb_new_selected_pair_t = void (*)(NiceAgent* agent, guint stream_id,
                                              guint component_id,
                                              const char* lfoundation,
@@ -73,15 +65,11 @@ typedef struct {
 
 class IceAgent {
  public:
-  void SetDirectErrorCallback(
-      std::function<void(MiniRtcDirectError)> callback) {
-    direct_error_ = std::move(callback);
-  }
-
   IceAgent(bool offer_peer, bool use_trickle_ice, bool use_reliable_ice,
-           MiniRtcTurnMode turn_mode, bool enable_srtp,
-           const IceServerConfiguration& ice_config,
-           const DirectIcePolicy& direct_policy = {});
+           bool enable_turn, bool force_turn, bool enable_srtp,
+           std::string& stun_ip, uint16_t stun_port, std::string& turn_ip,
+           uint16_t turn_port, std::string& turn_username,
+           std::string& turn_password);
   ~IceAgent();
 
   int CreateIceAgent(nice_cb_state_changed_t on_state_changed,
@@ -92,14 +80,11 @@ class IceAgent {
                      nice_cb_dtls_done_t on_cb_dtls_done, void* user_ptr);
 
   int DestroyIceAgent();
-  void StopSending();
 
   std::string GenerateLocalSdp();
   std::string AppendFingerprintLine(const std::string& sdp);
   std::string GetLocalStreamSdp(uint32_t stream_id);
   int SetRemoteSdp(const std::string& remote_sdp);
-  int AddRemoteCandidate(const std::string& candidate_sdp);
-  int SetRemoteCandidateGatheringDone();
   int GatherCandidates();
   ICE_STATE GetIceState();
 
@@ -118,12 +103,16 @@ class IceAgent {
  public:
   bool use_trickle_ice_ = true;
   bool use_reliable_ice_ = false;
-  MiniRtcTurnMode turn_mode_ = MiniRtcTurnMode::MiniRtcTurnDisabled;
+  bool enable_turn_ = false;
+  bool force_turn_ = false;
   bool enable_srtp_ = true;
 
-  IceServerConfiguration ice_config_;
-  DirectIcePolicy direct_policy_;
-  std::function<void(MiniRtcDirectError)> direct_error_;
+  std::string stun_ip_ = "";
+  uint16_t stun_port_ = 0;
+  std::string turn_ip_ = "";
+  uint16_t turn_port_ = 0;
+  std::string turn_username_ = "";
+  std::string turn_password_ = "";
 
   bool has_video_stream_ = true;
   uint32_t n_video_streams_ = 1;
@@ -138,24 +127,19 @@ class IceAgent {
  public:
   std::thread nice_thread_;
   std::atomic<NiceAgent*> agent_{nullptr};
-  std::atomic<GMainContext*> gcontext_{nullptr};
   std::atomic<GMainLoop*> gloop_{nullptr};
   std::atomic<bool> nice_inited_{false};
-  std::atomic<bool> init_failed_{false};
-  std::mutex init_mutex_;
-  std::condition_variable init_cv_;
-  bool init_done_ = false;
-  int init_status_ = -1;
 
   gboolean exit_nice_thread_ = false;
   bool controlling_ = false;
+  gchar* ice_ufrag_ = nullptr;
+  gchar* ice_password_ = nullptr;
   uint32_t stream_id_ = 0;
   uint32_t n_components_ = 1;
   std::string local_sdp_ = "";
   ICE_STATE state_ = ICE_STATE_LAST;
-  std::atomic<bool> destroyed_{false};
-  std::atomic<bool> agent_closed_{false};
-  std::atomic<bool> send_disabled_{false};
+  bool destroyed_ = false;
+  gboolean agent_closed_ = false;
 
   nice_cb_state_changed_t on_state_changed_{};
   nice_cb_new_selected_pair_t on_new_selected_pair_{};
@@ -171,23 +155,6 @@ class IceAgent {
   FILE* file_out_ = nullptr;
 
  private:
-  void DispatchIceCallback(std::function<void()> callback);
-  static void OnIceCheckStatusStatic(NiceAgent*, guint stream_id,
-                                     guint component_id, const gchar* status,
-                                     gpointer data);
-  static void OnStunMappingStatic(NiceAgent* agent, NiceCandidate* sample,
-                                  const gchar* server_ip, guint server_port,
-                                  guint sequence, gpointer data);
-  void ProbePredictedRemoteCandidates();
-  int64_t relay_selected_ms_ = 0;
-  static void OnNiceSelectedPairStatic(NiceAgent*, guint, guint, const char*,
-                                       const char*, gpointer);
-  std::atomic<bool> p2p_enhancement_enabled_{false};
-  std::mutex nat_mutex_;
-  std::map<std::string, std::vector<NatMappingSample>> nat_samples_;
-  std::mutex prediction_mutex_;
-  RemotePortPredictor port_predictor_;
-
   // dtls
   SSL_CTX* ssl_ctx_ = nullptr;
   SSL* ssl_ = nullptr;
@@ -197,45 +164,7 @@ class IceAgent {
   std::string dtls_fingerprint_;
   std::atomic<bool> dtls_started_{false};
   std::atomic<bool> dtls_handshake_done_{false};
-  std::atomic<bool> dtls_peer_verified_{false};
-  std::atomic<bool> dtls_failed_{false};
-  // A peer that never answers the DTLS handshake used to leave the session
-  // hanging in CONNECTED forever, so the deadline fails it instead.
-  static constexpr int64_t kDtlsHandshakeTimeoutMs = 20000;
-  DtlsHandshakeTimer dtls_timer_;
-  void FailDtlsHandshake(
-      MiniRtcDirectError error = MiniRtcDirectDtlsHandshakeFailed);
-  std::atomic<bool> remote_standard_srtp_key_layout_{false};
   std::string remote_fingerprint_;
-  std::string punch_remote_ufrag_;
-  const PunchConfig punch_config_ = ProcessPunchConfig();
-  const bool punch_offer_peer_;
-  std::atomic<bool> punch_remote_supported_{false};
-  std::atomic<bool> punch_retry_supported_{false};
-  std::atomic<bool> punch_negotiated_once_{false};
-  std::map<std::string, PunchMappingSnapshot> punch_snapshots_;
-  uint64_t punch_epoch_ = 1, punch_snapshot_id_ = 0;
-  std::unique_ptr<PunchRuntime> punch_runtime_;
-  GSource* punch_source_ = nullptr;
-  gulong punch_packet_handler_ = 0;
-  std::atomic<int64_t> punch_relay_ready_ms_{0};
-  int64_t punch_original_deadline_ms_ = 0;
-  bool punch_mapping_updated_ = false;
-  bool punch_attempted_ = false;
-  std::atomic<uint64_t> punch_log_id_{0};
-  bool punch_early_control_seen_ = false;
-  // Only the owning Nice/DTLS context can export. No keys before fingerprint
-  // verification; output is cleared even on failure.
-  bool ExportPunchKeys(punch::Keys& keys, punch::Id& generation) const;
-  bool CanAdvertiseUdpPunch() const;
-
-  punch::Bytes PunchGenerationContext(const std::string& remote_ufrag) const;
-  void MaybeStartPunch();
-  void MaybeStartDtls();
-  void StopPunch();
-  static gboolean PunchTickStatic(gpointer data);
-  static void OnPunchPacketStatic(NiceAgent*, guint, guint, guint64, guint64,
-                                  NiceCandidate*, GBytes*, gpointer);
 
   static void OnNiceRecvStatic(NiceAgent* agent, guint stream_id,
                                guint component_id, guint size, gchar* buffer,
@@ -243,9 +172,6 @@ class IceAgent {
   static void OnNiceStateChangedStatic(NiceAgent* agent, guint stream_id,
                                        guint component_id,
                                        NiceComponentState state, gpointer data);
-  static gboolean CloseNiceAgentStatic(gpointer data);
-  static void OnNiceAgentClosedStatic(GObject* source, GAsyncResult* result,
-                                      gpointer data);
   void OnNiceStateChanged(guint stream_id, guint component_id,
                           NiceComponentState state);
   void OnNiceRecv(NiceAgent* agent, guint stream_id, guint component_id,
@@ -262,15 +188,12 @@ class IceAgent {
 
   void GenerateDtlsCertificate(int days_valid = 365 * 30);
   std::string ComputeFingerprint(X509* cert);
-  bool ShouldUseDtls() const;
+  std::string ExtractAndStripFingerprint(const std::string& sdp);
 
   std::mutex dtls_mutex_;
-  std::mutex destroy_mutex_;
-  std::mutex send_mutex_;
   std::queue<std::vector<uint8_t>> dtls_incoming_;
 
   void CleanupDtls();
-  bool CompleteDtlsHandshake();
 };
 
 }  // namespace minirtc

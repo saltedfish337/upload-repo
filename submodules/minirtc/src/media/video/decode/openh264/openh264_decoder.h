@@ -13,22 +13,14 @@
 #include <wels/codec_ver.h>
 
 #include <functional>
-#include <memory>
-#include <vector>
 
 #include "media_codec.h"
-#include "../../encode/h264_bitstream_parser.h"
 
 namespace minirtc {
 
-#if defined(_WIN32) || defined(__linux__)
-class NativeNv12FramePool;
-#endif
-
 class OpenH264Decoder : public MediaCodec {
  public:
-  OpenH264Decoder(std::shared_ptr<SystemClock> clock,
-                  bool native_video_output = false);
+  OpenH264Decoder(std::shared_ptr<SystemClock> clock);
   virtual ~OpenH264Decoder();
 
  public:
@@ -38,15 +30,10 @@ class OpenH264Decoder : public MediaCodec {
              std::function<void(const DecodedFrame*)> on_receive_decoded_frame)
       override;
 
-  std::string GetDecoderName() const override { return "OpenH264 (H.264)"; }
+  std::string GetDecoderName() const override { return "OpenH264"; }
 
  private:
   std::shared_ptr<SystemClock> clock_ = nullptr;
-  bool native_video_output_ = false;
-#if defined(_WIN32) || defined(__linux__)
-  std::shared_ptr<NativeNv12FramePool> native_frame_pool_;
-#endif
-  H264BitstreamParser color_parser_;
   ISVCDecoder* openh264_decoder_ = nullptr;
   DecodedFrame* decoded_frame_ = nullptr;
   bool get_first_keyframe_ = false;
@@ -59,9 +46,13 @@ class OpenH264Decoder : public MediaCodec {
   uint32_t frame_height_ = 720;
 
   unsigned char* yuv420p_planes_[3] = {nullptr, nullptr, nullptr};
-  std::vector<unsigned char> yuv420p_frame_;
-  std::vector<unsigned char> nv12_frame_;
-  size_t frame_size_ = 0;
+  unsigned char* yuv420p_frame_ = nullptr;
+  unsigned char* nv12_frame_ = nullptr;
+  int yuv420p_frame_capacity_ = 0;
+  int yuv420p_frame_size_ = 0;
+
+  int nv12_frame_capacity_ = 0;
+  int nv12_frame_size_ = 0;
 };
 }  // namespace minirtc
 

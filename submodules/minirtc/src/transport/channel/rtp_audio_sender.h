@@ -8,10 +8,7 @@
 #define _RTP_AUDIO_SENDER_H_
 
 #include <functional>
-#include <mutex>
-#include <optional>
 
-#include "clock/system_clock.h"
 #include "io_statistics.h"
 #include "receiver_report.h"
 #include "ringbuffer.h"
@@ -24,50 +21,35 @@ namespace minirtc {
 class RtpAudioSender : public ThreadBase {
  public:
   RtpAudioSender();
-  RtpAudioSender(std::shared_ptr<SystemClock> clock,
-                 std::shared_ptr<IOStatistics> io_statistics);
+  RtpAudioSender(std::shared_ptr<IOStatistics> io_statistics);
   virtual ~RtpAudioSender();
 
  public:
-  void Enqueue(std::vector<std::unique_ptr<RtpPacket>> &rtp_packets,
-               int64_t media_time_us);
+  void Enqueue(std::vector<std::unique_ptr<RtpPacket>> &rtp_packets);
   void SetSendDataFunc(std::function<int(const char *, size_t)> data_send_func);
-  void SetPaused(bool paused);
   uint32_t GetSsrc() { return ssrc_; }
-  void SetAbsoluteSendTimeExtensionId(
-      std::optional<uint8_t> extension_id) {
-    abs_send_time_ext_id_ = extension_id;
-  }
   void OnReceiverReport(const ReceiverReport &receiver_report) {}
 
  private:
-  struct QueuedAudioPacket {
-    std::unique_ptr<RtpPacket> packet;
-    int64_t media_time_us = 0;
-    uint64_t generation = 0;
-  };
-
-  int SendRtpPacket(QueuedAudioPacket queued_packet);
+  int SendRtpPacket(std::unique_ptr<RtpPacket> rtp_packet);
   int SendRtcpSR(SenderReport &rtcp_sr);
+
+  bool CheckIsTimeSendSR();
 
  private:
   bool Process() override;
 
  private:
   std::function<int(const char *, size_t)> data_send_func_ = nullptr;
-  RingBuffer<QueuedAudioPacket> rtp_packet_queue_;
-  std::mutex send_mutex_;
-  bool paused_ = false;
-  uint64_t generation_ = 0;
+  RingBuffer<std::unique_ptr<RtpPacket>> rtp_packet_queue_;
 
  private:
   uint32_t ssrc_ = 0;
-  std::shared_ptr<SystemClock> clock_ = nullptr;
   std::shared_ptr<IOStatistics> io_statistics_ = nullptr;
+  uint32_t last_send_bytes_ = 0;
   uint32_t total_rtp_payload_sent_ = 0;
   uint32_t total_rtp_packets_sent_ = 0;
-  int64_t last_sender_report_time_us_ = 0;
-  std::optional<uint8_t> abs_send_time_ext_id_;
+  uint32_t last_send_rtcp_sr_packet_ts_ = 0;
 };
 }  // namespace minirtc
 

@@ -25,10 +25,6 @@ class OpenH264Encoder : public MediaCodec {
   virtual ~OpenH264Encoder();
 
   int Init(const MediaCodecConfig& config) override;
-  VideoResolutionLimits GetEncoderResolutionLimits() const override {
-    // H.264 Level 5.2 permits 543 macroblocks per side (Annex A).
-    return {543 * 16, 543 * 16};
-  }
 
   int Encode(const RawFrame& raw_frame,
              std::function<int(const EncodedFrame& encoded_frame)>
@@ -37,8 +33,6 @@ class OpenH264Encoder : public MediaCodec {
   int ForceIdr() override;
 
   int SetTargetBitrate(int bitrate) override;
-
-  int SetTargetFrameRate(int frame_rate) override;
 
   int GetResolution(int* width, int* height) const override {
     if (seq_ == 0) {
@@ -50,7 +44,7 @@ class OpenH264Encoder : public MediaCodec {
     return 0;
   }
 
-  std::string GetEncoderName() const override { return "OpenH264 (H.264)"; }
+  std::string GetEncoderName() const override { return "OpenH264"; }
 
  private:
   int InitEncoderParams(int width, int height);
@@ -63,14 +57,10 @@ class OpenH264Encoder : public MediaCodec {
   uint32_t frame_width_ = 3840;
   uint32_t frame_height_ = 2160;
   int key_frame_interval_ = 3000;
-  int target_bitrate_ = MINIRTC_INIT_BITRATE;
-  int max_bitrate_ = kDefaultMaxEncoderBitrateBps;
-  int max_payload_size_ = 1150;
+  int target_bitrate_ = 10000000;
+  int max_bitrate_ = 10000000;
+  int max_payload_size_ = 1400;
   int max_fps_ = 30;
-  bool desktop_realtime_rate_control_ = false;
-  MiniRtcVideoContentType video_content_type_ = MiniRtcVideoContentType::ScreenContent;
-  MiniRtcVideoDegradationPreference video_degradation_preference_ =
-      MiniRtcVideoDegradationPreference::MaintainFrameRate;
   std::vector<std::vector<uint8_t>> encoded_packets_;
   unsigned char* encoded_image_ = nullptr;
   FILE* file_h264_ = nullptr;

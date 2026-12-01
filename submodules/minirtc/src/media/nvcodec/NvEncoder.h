@@ -128,8 +128,7 @@ class NvEncoder {
    *  GetNextInputFrame() function.
    */
   virtual void EncodeFrame(std::vector<std::vector<uint8_t>>& vPacket,
-                           NV_ENC_PIC_PARAMS* pPicParams = nullptr,
-                           std::vector<uint32_t>* vPacketQp = nullptr);
+                           NV_ENC_PIC_PARAMS* pPicParams = nullptr);
 
   /**
    *  @brief  This function to flush the encoder queue.
@@ -145,7 +144,6 @@ class NvEncoder {
    *  Applications can call this function to query capabilities like maximum
    * encode dimensions, support for lookahead or the ME-only mode etc.
    */
-  bool SupportsCodec(GUID codec, NV_ENC_BUFFER_FORMAT format);
   int GetCapabilityValue(GUID guidCodec, NV_ENC_CAPS capsToQuery);
 
   /**
@@ -320,7 +318,8 @@ class NvEncoder {
       void* pBuffer, NV_ENC_INPUT_RESOURCE_TYPE eResourceType, int width,
       int height, int pitch, NV_ENC_BUFFER_FORMAT bufferFormat,
       NV_ENC_BUFFER_USAGE bufferUsage = NV_ENC_INPUT_IMAGE,
-      NV_ENC_FENCE_POINT_D3D12* pInputFencePoint = NULL);
+      NV_ENC_FENCE_POINT_D3D12* pInputFencePoint = NULL,
+      NV_ENC_FENCE_POINT_D3D12* pOutputFencePoint = NULL);
 
   /**
    *  @brief This function returns maximum width used to open the encoder
@@ -401,9 +400,8 @@ class NvEncoder {
    *  this may return without any output data.
    */
   void GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR>& vOutputBuffer,
-                         std::vector<std::vector<uint8_t>>& vPacket,
-                         bool bOutputDelay,
-                         std::vector<uint32_t>* vPacketQp = nullptr);
+                        std::vector<std::vector<uint8_t>>& vPacket,
+                        bool bOutputDelay);
 
   /**
    *  @brief This is a private function which is used to initialize the

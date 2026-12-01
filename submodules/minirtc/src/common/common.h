@@ -1,9 +1,3 @@
-/*
- * @Author: DI JUNKUN
- * @Date: 2024-12-18
- * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
- */
-
 #ifndef _COMMON_H_
 #define _COMMON_H_
 
@@ -24,8 +18,23 @@ constexpr size_t HASH_STRING_PIECE(const char *string_piece) {
   return result;
 }
 
-constexpr size_t operator""_H(const char *string_piece, size_t) {
+constexpr size_t operator"" _H(const char *string_piece, size_t) {
   return HASH_STRING_PIECE(string_piece);
+}
+
+inline const std::string GetIceUsername(const std::string &sdp) {
+  std::string result = "";
+
+  std::string start = "ice-ufrag:";
+  std::string end = "\r\n";
+  size_t startPos = sdp.find(start);
+  size_t endPos = sdp.find(end);
+
+  if (startPos != std::string::npos && endPos != std::string::npos) {
+    result = sdp.substr(startPos + start.length(),
+                        endPos - startPos - start.length());
+  }
+  return result;
 }
 
 // SSRCManager is used to manage the SSRCs that have been used.
@@ -66,13 +75,6 @@ inline uint32_t GenerateRandomSSRC() {
   std::random_device rd;
   std::mt19937 gen(rd());
   std::uniform_int_distribution<uint32_t> dis(1, 0xFFFFFFFF);
-  return dis(gen);
-}
-
-inline uint32_t GenerateRandomRtpTimestamp() {
-  std::random_device rd;
-  std::mt19937 gen(rd());
-  std::uniform_int_distribution<uint32_t> dis;
   return dis(gen);
 }
 

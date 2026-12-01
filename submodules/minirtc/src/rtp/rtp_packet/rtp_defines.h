@@ -11,7 +11,7 @@
 #include <cstdint>
 
 #define DEFAULT_MTU 1500
-#define MAX_NALU_LEN 1150
+#define MAX_NALU_LEN 1400
 
 namespace minirtc {
 namespace rtp {
@@ -22,18 +22,11 @@ typedef enum {
   H264_FEC_SOURCE = 97,
   H264_FEC_REPAIR = 98,
   AV1 = 99,
-  H265 = 101,  // 100 is reserved for H.265 padding probes.
-  H265_RTX = 126,
   OPUS = 111,
-  RS_FEC = 122,
   RTX = 127,
   DATA = 120,
   KCP = 121
 } PAYLOAD_TYPE;
-
-inline PAYLOAD_TYPE VideoRtxPayloadType(int media_pt) {
-  return media_pt == H265 ? H265_RTX : RTX;
-}
 
 typedef struct {
   uint8_t forbidden_bit : 1;
@@ -51,7 +44,6 @@ typedef struct {
 typedef enum { UNKNOWN = 0, NALU = 1, FU_A = 28, FU_B = 29 } NAL_UNIT_TYPE;
 
 const int kVideoPayloadTypeFrequency = 90000;
-const int kAudioPayloadTypeFrequency = 48000;
 
 static int kMsToRtpTimestamp = 90;
 }  // namespace rtp

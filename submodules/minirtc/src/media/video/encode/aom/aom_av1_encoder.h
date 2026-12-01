@@ -7,7 +7,6 @@
 #ifndef _AOM_AV1_ENCODER_H_
 #define _AOM_AV1_ENCODER_H_
 
-#include <atomic>
 #include <functional>
 #include <vector>
 
@@ -38,11 +37,7 @@ class AomAv1Encoder : public MediaCodec {
   virtual ~AomAv1Encoder();
 
  public:
-  int Init(const MediaCodecConfig& config) override;
-  VideoResolutionLimits GetEncoderResolutionLimits() const override {
-    // libaom accepts 16-bit frame dimensions minus one.
-    return {65536, 65536};
-  }
+  int Init(const MediaCodecConfig& config);
 
   int Encode(const RawFrame& raw_frame,
              std::function<int(const EncodedFrame& encoded_frame)>
@@ -62,7 +57,7 @@ class AomAv1Encoder : public MediaCodec {
     return 0;
   }
 
-  std::string GetEncoderName() const override { return "LibAOM (AV1)"; }
+  std::string GetEncoderName() const override { return "AomAV1"; }
 
  private:
   template <typename P>
@@ -79,9 +74,9 @@ class AomAv1Encoder : public MediaCodec {
   uint32_t frame_width_ = 1280;
   uint32_t frame_height_ = 720;
   int key_frame_interval_ = 3000;
-  int target_bitrate_ = MINIRTC_AVERAGE_BITRATE / 1000;
-  int max_bitrate_ = kDefaultMaxEncoderBitrateBps;
-  int max_payload_size_ = 1150;
+  int target_bitrate_ = 1000;
+  int max_bitrate_ = 2500000;
+  int max_payload_size_ = 1400;
   int max_fps_ = 30;
   int number_of_cores_ = 4;
 
@@ -99,14 +94,13 @@ class AomAv1Encoder : public MediaCodec {
   aom_codec_ctx_t aom_av1_encoder_ctx_;
   aom_codec_enc_cfg_t aom_av1_encoder_config_;
   bool disable_frame_dropping_ = true;
-  MediaCodecConfig config_;
   bool inited_ = false;
   int64_t timestamp_ = 0;
   aom_enc_frame_flags_t force_i_frame_flags_ = 0;
   uint8_t* encoded_frame_ = nullptr;
   size_t encoded_frame_capacity_ = 0;
   size_t encoded_frame_size_ = 0;
-  std::atomic<bool> force_i_frame_{false};
+  bool force_i_frame_ = false;
 };
 }  // namespace minirtc
 

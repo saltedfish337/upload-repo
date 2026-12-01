@@ -1,286 +1,21 @@
 #include "ice_transport.h"
-#include "video_frame_rate.h"
 
-#include <algorithm>
-#include <cctype>
-#include <charconv>
 #include <chrono>
-#include <cstddef>
-#include <cstdio>
-#include <cstring>
 #include <map>
 #include <nlohmann/json.hpp>
-#include <set>
-#include <sstream>
-#include <string_view>
 #include <thread>
 
 #include "common.h"
 #include "log.h"
-#include "rtp_extension_negotiation.h"
-#include "rtp_fec.h"
-#include "rtp_header_extension.h"
-#include "rtx_ssrc_mapping.h"
 
 using nlohmann::json;
 
 namespace minirtc {
-namespace {
-
-const char* CandidateTypeName(NiceCandidateType type) {
-  switch (type) {
-    case NICE_CANDIDATE_TYPE_HOST:
-      return "host";
-    case NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE:
-      return "srflx";
-    case NICE_CANDIDATE_TYPE_PEER_REFLEXIVE:
-      return "prflx";
-    case NICE_CANDIDATE_TYPE_RELAYED:
-      return "relay";
-  }
-  return "unknown";
-}
-
-const char* CandidateTransportName(NiceCandidateTransport transport) {
-  switch (transport) {
-    case NICE_CANDIDATE_TRANSPORT_UDP:
-      return "udp";
-    case NICE_CANDIDATE_TRANSPORT_TCP_ACTIVE:
-      return "tcp-active";
-    case NICE_CANDIDATE_TRANSPORT_TCP_PASSIVE:
-      return "tcp-passive";
-    case NICE_CANDIDATE_TRANSPORT_TCP_SO:
-      return "tcp-so";
-  }
-  return "unknown";
-}
-
-std::string CandidateAddress(const NiceAddress& address) {
-  char ip[NICE_ADDRESS_STRING_LEN] = {};
-  nice_address_to_string(&address, ip);
-  const std::string host = nice_address_ip_version(&address) == 6
-                               ? "[" + std::string(ip) + "]" : ip;
-  return host + ":" +
-         std::to_string(nice_address_get_port(&address));
-}
-
-std::string Trim(std::string value) {
-  const auto is_space = [](unsigned char c) { return std::isspace(c); };
-  value.erase(value.begin(),
-              std::find_if_not(value.begin(), value.end(), is_space));
-  value.erase(std::find_if_not(value.rbegin(), value.rend(), is_space).base(),
-              value.end());
-  return value;
-}
-
-std::optional<uint32_t> ParseUint32(std::string_view value) {
-  if (value.empty()) {
-    return std::nullopt;
-  }
-  uint32_t parsed = 0;
-  const auto result =
-      std::from_chars(value.data(), value.data() + value.size(), parsed);
-  if (result.ec != std::errc() ||
-      result.ptr != value.data() + value.size()) {
-    return std::nullopt;
-  }
-  return parsed;
-}
-
-std::string GetMediaSection(const std::string& sdp,
-                            const std::string& media_tag) {
-  const size_t start = sdp.find("m=" + media_tag);
-  if (start == std::string::npos) {
-    return {};
-  }
-  const size_t end = sdp.find("\nm=", start + 1);
-  return sdp.substr(start, end == std::string::npos ? std::string::npos
-                                                    : end - start);
-}
-
-std::string GetSessionSection(const std::string& sdp) {
-  const size_t media_start = sdp.find("m=");
-  return sdp.substr(0, media_start);
-}
-
-bool HasExtmap(const std::string& sdp_section) {
-  constexpr std::string_view kExtmapPrefix = "a=extmap:";
-  std::istringstream lines(sdp_section);
-  std::string line;
-  while (std::getline(lines, line)) {
-    if (Trim(line).rfind(kExtmapPrefix.data(), 0) == 0) {
-      return true;
-    }
-  }
-  return false;
-}
-
-RtpExtensionDirection GetMediaDirection(const std::string& media_section) {
-  std::istringstream lines(media_section);
-  std::string line;
-  while (std::getline(lines, line)) {
-    line = Trim(line);
-    if (line == "a=sendonly") {
-      return RtpExtensionDirection::kSendOnly;
-    }
-    if (line == "a=recvonly") {
-      return RtpExtensionDirection::kRecvOnly;
-    }
-    if (line == "a=inactive") {
-      return RtpExtensionDirection::kInactive;
-    }
-  }
-  return RtpExtensionDirection::kSendRecv;
-}
-
-AbsoluteSendTimeExtensionIds GetAbsoluteSendTimeExtensionIds(
-    const std::string& sdp, const std::string& media_tag) {
-  const std::string media_section = GetMediaSection(sdp, media_tag);
-  const std::string session_section = GetSessionSection(sdp);
-  const bool has_media_extmap = HasExtmap(media_section);
-  const bool has_session_extmap = HasExtmap(session_section);
-  if (has_media_extmap && has_session_extmap) {
-    AbsoluteSendTimeExtensionIds invalid_ids;
-    invalid_ids.valid = false;
-    return invalid_ids;
-  }
-  if (has_media_extmap) {
-    return ParseRemoteAbsoluteSendTimeExtension(
-        media_section, GetMediaDirection(media_section));
-  }
-  return ParseRemoteAbsoluteSendTimeExtension(session_section);
-}
-
-struct VideoTransportCapabilities {
-  bool rtx = false;
-  bool nack = false;
-  bool fir = false;
-  bool reduced_size_rtcp = false;
-};
-
-VideoTransportCapabilities ParseVideoTransportCapabilities(
-    const std::string& video_section, int media_payload_type) {
-  VideoTransportCapabilities capabilities;
-  if (video_section.empty()) {
-    return capabilities;
-  }
-
-  const std::string rtx_payload_type =
-      std::to_string(rtp::VideoRtxPayloadType(media_payload_type));
-  const std::string media_payload = std::to_string(media_payload_type);
-  const std::string rtpmap_prefix =
-      "a=rtpmap:" + rtx_payload_type + " ";
-  const std::string fmtp_prefix = "a=fmtp:" + rtx_payload_type + " ";
-  const std::string nack_feedback =
-      "a=rtcp-fb:" + media_payload + " nack";
-  const std::string fir_feedback =
-      "a=rtcp-fb:" + media_payload + " ccm fir";
-  bool payload_on_media_line = false;
-  bool has_rtx_mapping = false;
-  bool has_matching_apt = false;
-  bool has_nack_feedback = false;
-
-  std::istringstream lines(video_section);
-  std::string line;
-  while (std::getline(lines, line)) {
-    line = Trim(line);
-    if (line.rfind("m=video ", 0) == 0) {
-      std::istringstream fields(line);
-      std::string field;
-      while (fields >> field) {
-        payload_on_media_line |= field == rtx_payload_type;
-      }
-    }
-
-    if (line.rfind(rtpmap_prefix, 0) == 0) {
-      std::string codec = Trim(line.substr(rtpmap_prefix.size()));
-      std::transform(codec.begin(), codec.end(), codec.begin(),
-                     [](unsigned char c) { return std::tolower(c); });
-      has_rtx_mapping = codec == "rtx/90000";
-    }
-
-    if (line.rfind(fmtp_prefix, 0) == 0) {
-      std::istringstream parameters(line.substr(fmtp_prefix.size()));
-      std::string parameter;
-      while (std::getline(parameters, parameter, ';')) {
-        parameter = Trim(parameter);
-        const size_t separator = parameter.find('=');
-        if (separator != std::string::npos &&
-            Trim(parameter.substr(0, separator)) == "apt" &&
-            Trim(parameter.substr(separator + 1)) == media_payload) {
-          has_matching_apt = true;
-        }
-      }
-    }
-
-    has_nack_feedback |= line == nack_feedback || line == "a=rtcp-fb:* nack";
-    capabilities.fir |=
-        line == fir_feedback || line == "a=rtcp-fb:* ccm fir";
-    capabilities.reduced_size_rtcp |= line == "a=rtcp-rsize";
-  }
-
-  capabilities.rtx =
-      payload_on_media_line && has_rtx_mapping && has_matching_apt;
-  capabilities.nack = capabilities.rtx && has_nack_feedback;
-  return capabilities;
-}
-
-std::string BuildVideoTransportAttributes(int media_pt,
-                                          bool include_rtx, bool include_nack,
-                                          bool include_fir,
-                                          bool include_reduced_size_rtcp) {
-  const std::string media_payload = std::to_string(media_pt);
-  std::string attributes;
-  if (media_pt == rtp::H265) attributes += "a=rtpmap:" + media_payload + " H265/90000\n";
-  if (include_rtx) {
-    const std::string rtx_payload =
-        std::to_string(rtp::VideoRtxPayloadType(media_pt));
-    attributes += "a=rtpmap:" + rtx_payload + " rtx/90000\n";
-    attributes +=
-        "a=fmtp:" + rtx_payload + " apt=" + media_payload + "\n";
-  }
-  if (include_nack) {
-    attributes += "a=rtcp-fb:" + media_payload + " nack\n";
-  }
-  if (include_fir) {
-    attributes += "a=rtcp-fb:" + media_payload + " ccm fir\n";
-  }
-  if (include_reduced_size_rtcp) {
-    attributes += "a=rtcp-rsize\n";
-  }
-  return attributes;
-}
-
-void ConfigureMediaSection(std::string& sdp, const std::string& media_tag,
-                           const std::string& capability,
-                           const std::string& attributes) {
-  const size_t section_start = sdp.find("m=" + media_tag);
-  if (section_start == std::string::npos) {
-    return;
-  }
-
-  size_t media_line_end = sdp.find('\n', section_start);
-  if (media_line_end == std::string::npos) {
-    media_line_end = sdp.size();
-  }
-  const size_t replace_pos = sdp.find("ICE/SDP", section_start);
-  if (replace_pos != std::string::npos && replace_pos < media_line_end) {
-    sdp.replace(replace_pos, strlen("ICE/SDP"), capability);
-  }
-
-  const size_t next_section = sdp.find("\nm=", section_start + 1);
-  const size_t insert_pos =
-      next_section == std::string::npos ? sdp.size() : next_section + 1;
-  sdp.insert(insert_pos, attributes);
-}
-
-}  // namespace
 
 IceTransport::IceTransport(
     std::shared_ptr<SystemClock> clock, bool offer_peer,
     std::string& transmission_id, std::string& user_id,
-    std::string& remote_user_id,
-    std::shared_ptr<SignalSender> ice_ws_transmission,
+    std::string& remote_user_id, std::shared_ptr<WsClient> ice_ws_transmission,
     std::function<void(std::string, const std::string&)> on_ice_status_change,
     void* user_data)
     : clock_(clock),
@@ -290,41 +25,23 @@ IceTransport::IceTransport(
       remote_user_id_(remote_user_id),
       ice_ws_transport_(ice_ws_transmission),
       on_ice_status_change_(on_ice_status_change),
-      user_data_(user_data) {
-  receiver_rtt_ssrc_ = GenerateUniqueSsrc();
-}
+      user_data_(user_data) {}
 
-IceTransport::~IceTransport() {
-  is_closed_ = true;
-  if (ice_io_statistics_) ice_io_statistics_->Stop();
-  SSRCManager::Instance().DeleteSsrc(receiver_rtt_ssrc_);
-}
+IceTransport::~IceTransport() {}
 
 int IceTransport::SetLocalCapabilities(
-    bool hardware_acceleration, bool native_video_output,
-    bool use_trickle_ice, bool use_reliable_ice, MiniRtcTurnMode turn_mode,
-    bool enable_srtp,
-    MiniRtcVideoContentType video_content_type, MiniRtcVideoQuality video_quality,
-    int video_frame_rate,
-    MiniRtcVideoDegradationPreference video_degradation_preference,
-    rtp::PAYLOAD_TYPE prefered_video_payload_type,
+    bool hardware_acceleration, bool use_trickle_ice, bool use_reliable_ice,
+    bool enable_turn, bool force_turn, bool enable_srtp,
+    VideoQuality video_quality, rtp::PAYLOAD_TYPE prefered_video_payload_type,
     std::vector<int>& video_payload_types,
-    std::vector<int>& audio_payload_types,
-    StartingBitrates starting_bitrates, bool disable_receiver_padding_probing,
-    bool desktop_realtime_rate_control) {
-  starting_bitrates_ = starting_bitrates;
-  disable_receiver_padding_probing_ = disable_receiver_padding_probing;
-  desktop_realtime_rate_control_ = desktop_realtime_rate_control;
+    std::vector<int>& audio_payload_types) {
   hardware_acceleration_ = hardware_acceleration;
-  native_video_output_ = native_video_output;
   use_trickle_ice_ = use_trickle_ice;
   use_reliable_ice_ = use_reliable_ice;
-  turn_mode_ = turn_mode;
+  enable_turn_ = enable_turn;
+  force_turn_ = force_turn;
   enable_srtp_ = enable_srtp;
-  video_content_type_ = video_content_type;
   video_quality_ = video_quality;
-  video_frame_rate_ = NormalizeVideoFrameRate(video_frame_rate);
-  video_degradation_preference_ = video_degradation_preference;
   prefered_video_payload_type_ = prefered_video_payload_type;
   support_video_payload_types_ = video_payload_types;
   support_audio_payload_types_ = audio_payload_types;
@@ -332,54 +49,38 @@ int IceTransport::SetLocalCapabilities(
   return 0;
 }
 
-int IceTransport::InitIceTransmission(
-    const IceServerConfiguration& ice_config) {
-  if (!direct_policy_.enabled() && !ice_config.Fresh()) return -1;
+int IceTransport::InitIceTransmission(std::string& stun_ip, int stun_port,
+                                      std::string& turn_ip, int turn_port,
+                                      std::string& turn_username,
+                                      std::string& turn_password) {
   ice_agent_ = std::make_unique<IceAgent>(
-      offer_peer_, use_trickle_ice_, use_reliable_ice_, turn_mode_,
-      enable_srtp_, ice_config, direct_policy_);
+      offer_peer_, use_trickle_ice_, use_reliable_ice_, enable_turn_,
+      force_turn_, enable_srtp_, stun_ip, stun_port, turn_ip, turn_port,
+      turn_username, turn_password);
 
   ice_io_statistics_ = std::make_unique<IOStatistics>(
       [this](const IOStatistics::NetTrafficStats& net_traffic_stats) {
-        const auto rtt_ms = ice_io_statistics_->TakeRttMs();
-        // A receive-only peer cannot derive RTT from its own media SRs.
-        // Probe once per reporting interval, independent of audio/video sends.
-        if (!is_closed_ && ice_agent_) {
-          const int64_t now_us = clock_->CurrentTimeUs();
-          const auto probe = receiver_rtt_.Probe(
-              receiver_rtt_ssrc_, clock_->MonotonicTimeUsToNtp(now_us), now_us);
-          ice_agent_->Send(reinterpret_cast<const char*>(probe.data()),
-                           probe.size());
-        }
         if (on_receive_net_status_report_) {
-          MiniRtcNetTrafficStats minirtc_net_traffic_stats{};
-          // IOStatistics contains counters only; transport state is appended
-          // to the public report and must not be copied from that buffer.
-          static_assert(offsetof(MiniRtcNetTrafficStats, srtp_active) ==
-                        sizeof(IOStatistics::NetTrafficStats));
-          memcpy(&minirtc_net_traffic_stats, &net_traffic_stats,
-                 sizeof(net_traffic_stats));
-          minirtc_net_traffic_stats.srtp_active =
-              ice_transport_controller_ &&
-              ice_transport_controller_->IsSrtpActive();
-          minirtc_net_traffic_stats.rtt_ms = rtt_ms.value_or(-1);
-          if (ice_transport_controller_)
-            ice_transport_controller_->PopulateVideoCodecStats(
-                minirtc_net_traffic_stats);
-          ReportNetworkStats(minirtc_net_traffic_stats);
+          XNetTrafficStats xnet_traffic_stats;
+          memcpy(&xnet_traffic_stats, &net_traffic_stats,
+                 sizeof(XNetTrafficStats));
+          on_receive_net_status_report_(
+              user_id_.data(), user_id_.size(), TraversalMode(traversal_type_),
+              &xnet_traffic_stats, remote_user_id_.data(),
+              remote_user_id_.size(), user_data_);
         }
       });
 
-  ice_agent_->SetDirectErrorCallback(direct_error_);
-  const int init_result = ice_agent_->CreateIceAgent(
+  ice_agent_->CreateIceAgent(
       [](NiceAgent* agent, guint stream_id, guint component_id,
          NiceComponentState state, gpointer user_ptr) {
         static_cast<IceTransport*>(user_ptr)->OnIceStateChange(
             agent, stream_id, component_id, state, user_ptr);
       },
-      [](NiceAgent* agent, NiceCandidate* candidate, gpointer user_ptr) {
+      [](NiceAgent* agent, guint stream_id, guint component_id,
+         gchar* foundation, gpointer user_ptr) {
         static_cast<IceTransport*>(user_ptr)->OnNewLocalCandidate(
-            agent, candidate);
+            agent, stream_id, component_id, foundation, user_ptr);
       },
       [](NiceAgent* agent, guint stream_id, gpointer user_ptr) {
         static_cast<IceTransport*>(user_ptr)->OnGatheringDone(agent, stream_id,
@@ -400,15 +101,8 @@ int IceTransport::InitIceTransmission(
       },
       this);
 
-  if (init_result != 0) {
-    LOG_ERROR("ICE agent initialization failed; aborting transmission");
-    return init_result;
-  }
-
   ice_transport_controller_ = std::make_shared<IceTransportController>(
-      clock_, ice_agent_, ice_io_statistics_, enable_srtp_, video_quality_,
-      video_frame_rate_, video_content_type_, video_degradation_preference_,
-      starting_bitrates_, disable_receiver_padding_probing_, desktop_realtime_rate_control_);
+      clock_, ice_agent_, ice_io_statistics_, enable_srtp_, video_quality_);
 
   return 0;
 }
@@ -418,32 +112,17 @@ void IceTransport::OnIceStateChange(NiceAgent* agent, guint stream_id,
                                     NiceComponentState state,
                                     gpointer user_ptr) {
   if (!is_closed_) {
-    LOG_INFO("ICE state change: {}", nice_component_state_to_string(state));
-    LOG_DEBUG("[{}->{}] ICE state change: {}", user_id_, remote_user_id_,
-              nice_component_state_to_string(state));
-    state_.store(state);
-    const IcePathAvailabilityChange availability_change =
-        component_state_tracker_.Update(state);
+    LOG_INFO("[{}->{}] state_change: {}", user_id_, remote_user_id_,
+             nice_component_state_to_string(state));
+    state_ = state;
 
     if (state == NICE_COMPONENT_STATE_READY) {
-      ice_agent_->StartDtls(offer_peer_);
-    }
-
-    if (availability_change ==
-        IcePathAvailabilityChange::BecameAvailable) {
       ice_io_statistics_->Start();
+      ice_agent_->StartDtls(offer_peer_);
+
       if (ice_transport_controller_) {
         ice_transport_controller_->UpdateNetworkAvaliablity(true);
       }
-    } else if (availability_change ==
-               IcePathAvailabilityChange::BecameUnavailable) {
-      if (ice_transport_controller_) {
-        ice_transport_controller_->UpdateNetworkAvaliablity(false);
-      }
-    } else if (component_state_tracker_.IsUsable() &&
-               state != NICE_COMPONENT_STATE_READY) {
-      LOG_INFO("ICE recheck entered [{}]; retaining established media path",
-               nice_component_state_to_string(state));
     }
 
     on_ice_status_change_(nice_component_state_to_string(state),
@@ -451,84 +130,40 @@ void IceTransport::OnIceStateChange(NiceAgent* agent, guint stream_id,
   }
 }
 
-void IceTransport::OnNewLocalCandidate(NiceAgent* agent, NiceCandidate* cand) {
-  if (!use_trickle_ice_ || !cand) return;
-  if (direct_policy_.enabled()) {
-    NiceAddress pinned{};
-    const bool valid = nice_address_set_from_string(
-        &pinned, direct_policy_.local_address.c_str());
-    if (cand->type != NICE_CANDIDATE_TYPE_HOST ||
-        cand->transport != NICE_CANDIDATE_TRANSPORT_UDP ||
-        cand->component_id != NICE_COMPONENT_TYPE_RTP || !valid ||
-        !nice_address_equal_no_port(&cand->addr, &pinned) ||
-        (nice_address_ip_version(&pinned) == 6 &&
-         cand->addr.s.ip6.sin6_scope_id != pinned.s.ip6.sin6_scope_id)) {
-      if (direct_error_) direct_error_(MiniRtcDirectNetworkPolicyFailed);
-      return;
-    }
-  }
-  std::lock_guard<std::mutex> lock(local_candidate_mutex_);
-  if (local_gathering_done_sent_) return;
-  gchar* sdp = nice_agent_generate_local_candidate_sdp(agent, cand);
-  if (!sdp) {
-    LOG_WARN("Failed to serialize local ICE candidate");
-    return;
-  }
-  const std::string candidate_sdp(sdp);
-  g_free(sdp);
-  if (!seen_local_candidate_sdps_.insert(candidate_sdp).second) return;
+void IceTransport::OnNewLocalCandidate(NiceAgent* agent, guint stream_id,
+                                       guint component_id, gchar* foundation,
+                                       gpointer user_ptr) {
+  if (use_trickle_ice_) {
+    GSList* cands =
+        nice_agent_get_local_candidates(agent, stream_id, component_id);
+    NiceCandidate* cand;
+    for (GSList* i = cands; i; i = i->next) {
+      cand = (NiceCandidate*)i->data;
+      if (g_strcmp0(cand->foundation, foundation) == 0) {
+        gchar* new_local_candidate_gstr =
+            nice_agent_generate_local_candidate_sdp(agent, cand);
+        new_local_candidate_ = new_local_candidate_gstr;
+        g_free(new_local_candidate_gstr);
 
-  LOG_DEBUG("[{}->{}] local ICE candidate type={} transport={} address={} base={}",
-           user_id_, remote_user_id_, CandidateTypeName(cand->type),
-           CandidateTransportName(cand->transport), CandidateAddress(cand->addr),
-           CandidateAddress(cand->base_addr));
-  json message = {{"type", "new_candidate"},
-                  {"transmission_id", transmission_id_},
-                  {"user_id", user_id_},
-                  {"remote_user_id", remote_user_id_},
-                  {"sdp", candidate_sdp},
-                  {"ufrag", local_ice_username_}};
-  if (ice_ws_transport_) ice_ws_transport_->Send(message.dump());
+        json message = {{"type", "new_candidate"},
+                        {"transmission_id", transmission_id_},
+                        {"user_id", user_id_},
+                        {"remote_user_id", remote_user_id_},
+                        {"sdp", new_local_candidate_}};
+
+        if (ice_ws_transport_) {
+          ice_ws_transport_->Send(message.dump());
+        }
+      }
+    }
+
+    g_slist_free_full(cands, (GDestroyNotify)nice_candidate_free);
+  }
 }
 
 void IceTransport::OnGatheringDone(NiceAgent* agent, guint stream_id,
                                    gpointer user_ptr) {
-  size_t host_count = 0;
-  size_t srflx_count = 0;
-  size_t relay_count = 0;
-  GSList* candidates = nice_agent_get_local_candidates(
-      agent, stream_id, NICE_COMPONENT_TYPE_RTP);
-  for (GSList* item = candidates; item != nullptr; item = item->next) {
-    auto* candidate = static_cast<NiceCandidate*>(item->data);
-    if (candidate->type == NICE_CANDIDATE_TYPE_HOST) {
-      ++host_count;
-    } else if (candidate->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE) {
-      ++srflx_count;
-    } else if (candidate->type == NICE_CANDIDATE_TYPE_RELAYED) {
-      ++relay_count;
-    }
-  }
-  g_slist_free_full(candidates,
-                    reinterpret_cast<GDestroyNotify>(nice_candidate_free));
-  LOG_INFO("ICE gathering done: host={} srflx={} relay={}", host_count,
-           srflx_count, relay_count);
-
-  if (use_trickle_ice_) {
-    std::lock_guard<std::mutex> lock(local_candidate_mutex_);
-    if (local_gathering_done_sent_) return;
-    local_gathering_done_sent_ = true;
-    // Reuse the established candidate message so signaling servers which
-    // whitelist message types can forward the RFC 8838 completion marker.
-    json message = {{"type", "new_candidate"},
-                    {"transmission_id", transmission_id_},
-                    {"user_id", user_id_},
-                    {"remote_user_id", remote_user_id_},
-                    {"sdp", "a=end-of-candidates\r\n"},
-                    {"ufrag", local_ice_username_}};
-    if (ice_ws_transport_) {
-      ice_ws_transport_->Send(message.dump());
-    }
-  }
+  LOG_INFO("[{}->{}] gather_done", user_id_, remote_user_id_);
 
   if (!use_trickle_ice_) {
     if (offer_peer_) {
@@ -544,100 +179,32 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
                                      const char* lfoundation,
                                      const char* rfoundation,
                                      gpointer user_ptr) {
-  LOG_DEBUG("new selected pair: [{}] [{}]", lfoundation, rfoundation);
+  LOG_INFO("new selected pair: [{}] [{}]", lfoundation, rfoundation);
   NiceCandidate* local = nullptr;
   NiceCandidate* remote = nullptr;
-  if (!nice_agent_get_selected_pair(agent, stream_id, component_id, &local,
-                                    &remote) ||
-      local == nullptr || remote == nullptr) {
-    LOG_WARN("Selected ICE pair is not available yet");
-    return;
-  }
-  LOG_INFO("Selected ICE path: local={}/{} remote={}/{}",
-           CandidateTypeName(local->type),
-           CandidateTransportName(local->transport),
-           CandidateTypeName(remote->type),
-           CandidateTransportName(remote->transport));
-  const auto local_address = CandidateAddress(local->addr);
-  const auto remote_address = CandidateAddress(remote->addr);
-  LOG_DEBUG("Selected ICE addresses: local={} remote={}", local_address, remote_address);
-  const bool relay = local->type == NICE_CANDIDATE_TYPE_RELAYED ||
-                     remote->type == NICE_CANDIDATE_TYPE_RELAYED;
-  TraversalType previous;
-  {
-    std::lock_guard lock(selected_pair_mutex_);
-    previous = traversal_type_;
-    traversal_type_ = relay ? TraversalType::TRelay : TraversalType::TP2P;
-    local_endpoint_ = relay ? "" : local_address;
-    remote_endpoint_ = relay ? "" : remote_address;
-  }
-  if (on_selected_route_ && previous != (relay ? TraversalType::TRelay : TraversalType::TP2P))
-    on_selected_route_(relay);
-  if (relay) {
+  nice_agent_get_selected_pair(agent, stream_id, component_id, &local, &remote);
+  if (local->type == NICE_CANDIDATE_TYPE_RELAYED &&
+      remote->type == NICE_CANDIDATE_TYPE_RELAYED) {
     LOG_INFO("Traversal using relay server");
-    if (previous != TraversalType::TRelay &&
-        g_object_class_find_property(G_OBJECT_GET_CLASS(agent),
-                                     "relay-upgrade-timeout") != nullptr) {
-      guint upgrade_window_ms = 0;
-      g_object_get(agent, "relay-upgrade-timeout", &upgrade_window_ms, nullptr);
-      if (upgrade_window_ms > 0) {
-        LOG_INFO(
-            "Keep relay active while checking direct paths for up to {} ms",
-            upgrade_window_ms);
-      }
-    }
+    traversal_type_ = TraversalType::TRelay;
   } else {
-    if (previous == TraversalType::TRelay) {
-      LOG_INFO("ICE relay upgraded to P2P without restarting media");
-    }
     LOG_INFO("Traversal using p2p");
+    traversal_type_ = TraversalType::TP2P;
   }
-  if (ice_transport_controller_) {
-    // A selected-pair change can alter path asymmetry. Discard calibrations
-    // and outstanding exchanges from the previous path, even for P2P -> P2P.
-    receiver_rtt_.Reset();
-    ice_transport_controller_->ResetTransportClockOffset();
-    ice_transport_controller_->SetRelayPath(relay);
-  }
-  MiniRtcNetTrafficStats net_traffic_stats{};
-  net_traffic_stats.srtp_active = ice_transport_controller_ &&
-                                ice_transport_controller_->IsSrtpActive();
+  XNetTrafficStats net_traffic_stats;
+  memset(&net_traffic_stats, 0, sizeof(net_traffic_stats));
 
-  ReportNetworkStats(net_traffic_stats);
-}
-
-void IceTransport::ReportNetworkStats(MiniRtcNetTrafficStats& stats) {
-  if (!on_receive_net_status_report_) return;
-  MiniRtcTraversalMode mode;
-  {
-    std::lock_guard lock(selected_pair_mutex_);
-    mode = static_cast<MiniRtcTraversalMode>(traversal_type_);
-    std::snprintf(stats.local_endpoint, sizeof(stats.local_endpoint), "%s",
-                  local_endpoint_.c_str());
-    std::snprintf(stats.remote_endpoint, sizeof(stats.remote_endpoint), "%s",
-                  remote_endpoint_.c_str());
-  }
-  on_receive_net_status_report_(user_id_.data(), user_id_.size(), mode, &stats,
-                                remote_user_id_.data(), remote_user_id_.size(),
-                                user_data_);
+  on_receive_net_status_report_(user_id_.data(), user_id_.size(),
+                                TraversalMode(traversal_type_),
+                                &net_traffic_stats, remote_user_id_.data(),
+                                remote_user_id_.size(), user_data_);
 }
 
 void IceTransport::OnDtlsHandshakeDone(gpointer user_ptr) {
   if (enable_srtp_) {
     LOG_INFO("DTLS handshake done");
     if (ice_transport_controller_) {
-      const int error =
-          ice_transport_controller_->OnDtlsHandshakeDone(user_ptr);
-      if (direct_policy_.enabled()) {
-        if (!ice_transport_controller_->IsSrtpActive()) {
-          if (direct_error_)
-            direct_error_(error ? static_cast<MiniRtcDirectError>(error)
-                                : MiniRtcDirectSrtpInstallFailed);
-          on_ice_status_change_("failed", remote_user_id_);
-        } else if (!secure_ready_reported_.exchange(true)) {
-          on_ice_status_change_("secure_ready", remote_user_id_);
-        }
-      }
+      ice_transport_controller_->OnDtlsHandshakeDone(user_ptr);
     }
   }
 }
@@ -654,7 +221,7 @@ uint32_t GetRtpSsrc(const char* buffer, size_t size) {
 void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
                                    guint component_id, guint size,
                                    gchar* buffer, gpointer user_ptr) {
-  if (is_closed_ || !buffer) {
+  if (is_closed_) {
     return;
   }
 
@@ -669,27 +236,23 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
     return;
   }
 
-  // RTCP can be shorter than the fixed RTP header, so check after demux.
-  if (size < kFixedHeaderSize) {
-    return;
-  }
+  // if SRTP enabled, try to decrypt first
+  if (enable_srtp_) {
+    bool is_audio = CheckIsAudioPacket(buffer, size);
+    bool is_data = CheckIsDataPacket(buffer, size);
 
-  // The negotiated mode is fixed for this transport. Legacy peers send
-  // audio/data in plaintext even when their video uses SRTP.
-  const bool is_audio_or_data =
-      CheckIsAudioPacket(buffer, size) || CheckIsDataPacket(buffer, size);
-  if (enable_srtp_ && (audio_data_srtp_enabled_ || !is_audio_or_data)) {
-    const int result = ice_transport_controller_->DecryptIncomingPacket(
-        reinterpret_cast<uint8_t*>(buffer), &len, &ssrc);
-    if (result < 0) {
-      uint8_t payload_type = buffer[1] & 0x7F;
-      LOG_ERROR("SRTP unprotect failed for SSRC {} [{} {}]: {} ({})", ssrc,
-                payload_type, size,
-                SrtpEngine::ErrToStr(static_cast<srtp_err_status_t>(-result)),
-                -result);
-      return;
+    // do not decrypt audio and data packet because they are not encrypted now
+    if (!is_audio && !is_data) {
+      if (!ice_transport_controller_->DecryptIncomingPacket(
+              reinterpret_cast<uint8_t*>(buffer), &len, &ssrc)) {
+        uint8_t payload_type = buffer[1] & 0x7F;
+        LOG_ERROR("Unknown packet [{} {}]", payload_type, size);
+        return;
+      }
+      size = static_cast<guint>(len);
+    } else {
+      ssrc = GetRtpSsrc(buffer, size);
     }
-    size = static_cast<guint>(len);
   } else {
     if (!CheckIsRtpPacket(buffer, size)) {
       uint8_t payload_type = buffer[1] & 0x7F;
@@ -718,87 +281,125 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
 
 bool IceTransport::ParseRtcpPacket(const uint8_t* buffer, size_t size,
                                    RtcpPacketInfo* rtcp_packet_info) {
-  if (!buffer || !rtcp_packet_info || size == 0) {
-    return false;
-  }
-
-  const uint8_t* next_block = buffer;
-  size_t remaining = size;
+  RtcpCommonHeader rtcp_block;
+  // If a sender report is received but no DLRR, we need to reset the
+  // roundTripTime stat according to the standard, see
+  // https://www.w3.org/TR/webrtc-stats/#dom-rtcremoteoutboundrtpstreamstats-roundtriptime
+  struct RtcpReceivedBlock {
+    bool sender_report = false;
+    bool dlrr = false;
+  };
+  // For each remote SSRC we store if we've received a sender report or a DLRR
+  // block.
   bool valid = true;
-  while (remaining > 0) {
-    RtcpCommonHeader rtcp_block;
-    if (!rtcp_block.Parse(next_block, remaining)) {
-      return false;
-    }
-    const size_t block_size = rtcp_block.packet_size();
-    if (block_size == 0 || block_size > remaining) {
-      return false;
-    }
-    bool block_valid = true;
-    switch (rtcp_block.type()) {
-      case 207:  // RFC 3611 extended report.
-        block_valid = HandleExtendedReport(rtcp_block);
-        break;
-      case RtcpPacket::RtcpPayloadType::SR:
-        block_valid = HandleSenderReport(rtcp_block, rtcp_packet_info);
-        break;
-      case RtcpPacket::RtcpPayloadType::RR:
-        block_valid = HandleReceiverReport(rtcp_block, rtcp_packet_info);
-        break;
-      case RtpFeedback::kPacketType:
-        switch (rtcp_block.fmt()) {
-          case webrtc::rtcp::CongestionControlFeedback::kFeedbackMessageType:
-            block_valid =
-                HandleCongestionControlFeedback(rtcp_block, rtcp_packet_info);
-            break;
-          case webrtc::rtcp::Nack::kFeedbackMessageType:
-            block_valid = HandleNack(rtcp_block, rtcp_packet_info);
-            break;
-          default:
-            break;
-        }
-        break;
-      case webrtc::rtcp::Fir::kPacketType:
-        if (rtcp_block.fmt() ==
-            webrtc::rtcp::Fir::kFeedbackMessageType) {
-          block_valid = HandleFir(rtcp_block, rtcp_packet_info);
-        }
-        break;
-      default:
-        break;
-    }
-    valid = valid && block_valid;
-    next_block = rtcp_block.NextPacket();
-    remaining -= block_size;
+  if (!rtcp_block.Parse(buffer, size)) {
+    valid = false;
+    return valid;
   }
 
-  if (valid && ice_transport_controller_ &&
-      !rtcp_packet_info->report_block_datas.empty()) {
-    ice_transport_controller_->OnReceiverReport(
-        rtcp_packet_info->report_block_datas);
+  switch (rtcp_block.type()) {
+    case RtcpPacket::RtcpPayloadType::SR:
+      valid = HandleSenderReport(rtcp_block, rtcp_packet_info);
+      // received_blocks[rtcp_packet_info->remote_ssrc].sender_report = true;
+      break;
+    case RtcpPacket::RtcpPayloadType::RR:
+      valid = HandleReceiverReport(rtcp_block, rtcp_packet_info);
+      break;
+    case RtpFeedback::kPacketType:
+      switch (rtcp_block.fmt()) {
+        case webrtc::rtcp::CongestionControlFeedback::kFeedbackMessageType:
+          valid = HandleCongestionControlFeedback(rtcp_block, rtcp_packet_info);
+          break;
+        case webrtc::rtcp::Nack::kFeedbackMessageType:
+          valid = HandleNack(rtcp_block, rtcp_packet_info);
+          break;
+        case webrtc::rtcp::Fir::kFeedbackMessageType:
+          valid = HandleFir(rtcp_block, rtcp_packet_info);
+          break;
+        default:
+          break;
+      }
+      break;
+
+    // case rtcp::Psfb::kPacketType:
+    //   switch (rtcp_block.fmt()) {
+    //     case rtcp::Pli::kFeedbackMessageType:
+    //       valid = HandlePli(rtcp_block, rtcp_packet_info);
+    //       break;
+    //     case rtcp::Fir::kFeedbackMessageType:
+    //       valid = HandleFir(rtcp_block, rtcp_packet_info);
+    //       break;
+    //     case rtcp::Psfb::kAfbMessageType:
+    //       HandlePsfbApp(rtcp_block, rtcp_packet_info);
+    //       break;
+    //     default:
+    //       ++num_skipped_packets_;
+    //       break;
+    //   }
+    //   break;
+    default:
+      break;
   }
+
+  // if (num_skipped_packets_ > 0) {
+  //   const Timestamp now = env_.clock().CurrentTime();
+  //   if (now - last_skipped_packets_warning_ >= kMaxWarningLogInterval) {
+  //     last_skipped_packets_warning_ = now;
+  //     RTC_LOG(LS_WARNING)
+  //         << num_skipped_packets_
+  //         << " RTCP blocks were skipped due to being malformed or of "
+  //            "unrecognized/unsupported type, during the past "
+  //         << kMaxWarningLogInterval << " period.";
+  //   }
+  // }
+
+  // if (!valid) {
+  //   ++num_skipped_packets_;
+  //   return false;
+  // }
+
+  // for (const auto &rb : received_blocks) {
+  //   if (rb.second.sender_report && !rb.second.dlrr) {
+  //     auto rtt_stats = non_sender_rtts_.find(rb.first);
+  //     if (rtt_stats != non_sender_rtts_.end()) {
+  //       rtt_stats->second.Invalidate();
+  //     }
+  //   }
+  // }
+
+  // if (packet_type_counter_observer_) {
+  //   packet_type_counter_observer_->RtcpPacketTypesCounterUpdated(
+  //       local_media_ssrc(), packet_type_counter_);
+  // }
+
   return valid;
 }
 
 void IceTransport::HandleReportBlock(const RtcpReportBlock& rtcp_report_block,
                                      RtcpPacketInfo* packet_information,
                                      uint32_t remote_ssrc) {
-  const int64_t now_us = clock_->CurrentTimeUs();
-  const uint64_t now_ntp = clock_->MonotonicTimeUsToNtp(now_us);
+  int64_t now = clock_->CurrentTime();
 
   RtcpReportBlock report_block_data;
 
+  int64_t now_ntp = clock_->ConvertToNtpTime(now);
+  // Number of seconds since 1900 January 1 00:00 GMT (see
+  // https://tools.ietf.org/html/rfc868).
   report_block_data.SetReportBlock(remote_ssrc, rtcp_report_block,
-                                   clock_->NtpToUtcTimeUs(now_ntp), now_us);
+                                   clock_->NtpToUtc(now_ntp), now);
 
   uint32_t send_time_ntp = rtcp_report_block.LastSr();
   if (send_time_ntp != 0) {
     uint32_t delay_ntp = rtcp_report_block.DelaySinceLastSr();
-    const uint32_t receive_time_ntp = SystemClock::CompactNtp(now_ntp);
+    // Local NTP time.
+    constexpr uint64_t kNtpFractionalUnit = 0x100000000;
+    uint32_t seconds = now_ntp / kNtpFractionalUnit;
+    uint32_t fractions = now_ntp % kNtpFractionalUnit;
+    uint32_t receive_time_ntp = (seconds << 16) | (fractions >> 16);
     // RTT in 1/(2^16) seconds.
     uint32_t rtt_ntp = receive_time_ntp - delay_ntp - send_time_ntp;
-    const int64_t rtt =
-        SystemClock::CompactNtpIntervalToMilliseconds(rtt_ntp);
+    // Convert to 1/1000 seconds (milliseconds).
+    int64_t rtt = static_cast<int64_t>((rtt_ntp * 1000) / (1 << 16));
     report_block_data.AddRoundTripTimeSample(rtt);
     packet_information->rtt = rtt;
   }
@@ -834,6 +435,10 @@ bool IceTransport::HandleReceiverReport(const RtcpCommonHeader& rtcp_block,
     HandleReportBlock(rtcp_report_block, rtcp_packet_info, remote_ssrc);
   }
 
+  if (ice_transport_controller_) {
+    ice_transport_controller_->OnReceiverReport(
+        rtcp_packet_info->report_block_datas);
+  }
   return true;
 }
 
@@ -863,8 +468,7 @@ bool IceTransport::HandleNack(const RtcpCommonHeader& rtcp_block,
   }
 
   if (ice_transport_controller_) {
-    ice_transport_controller_->OnReceiveNack(nack.media_ssrc(),
-                                             nack.packet_ids());
+    ice_transport_controller_->OnReceiveNack(nack.packet_ids());
     return true;
   }
 
@@ -879,55 +483,15 @@ bool IceTransport::HandleFir(const RtcpCommonHeader& rtcp_block,
   }
 
   if (ice_transport_controller_) {
-    for (const auto& request : fir.requests()) {
-      ice_transport_controller_->FullIntraRequest(request.ssrc);
-    }
+    ice_transport_controller_->FullIntraRequest();
     return true;
   }
 
   return false;
 }
 
-bool IceTransport::HandleExtendedReport(const RtcpCommonHeader& block) {
-  const int64_t arrival_us = clock_->CurrentTimeUs();
-  ReceiverRtt::Report report;
-  if (!ReceiverRtt::Parse(block.payload(), block.payload_size_bytes(), report))
-    return false;
-  if (report.NeedsReply() && ice_agent_) {
-    const int64_t reply_us = clock_->CurrentTimeUs();
-    const auto reply = ReceiverRtt::Reply(
-        receiver_rtt_ssrc_, report.sender_ssrc, *report.reference_time,
-        std::max<int64_t>(0, reply_us - arrival_us),
-        clock_->MonotonicTimeUsToNtp(reply_us));
-    ice_agent_->Send(reinterpret_cast<const char*>(reply.data()), reply.size());
-  }
-  for (const auto& reply : report.replies) {
-    if (auto rtt =
-            receiver_rtt_.Receive(reply, receiver_rtt_ssrc_, arrival_us)) {
-      if (ice_transport_controller_) {
-        ice_transport_controller_->OnTransportRtt(*rtt / 1000.0);
-        // The matched probe supplies t1/t4, DLRR supplies t3-t2, and RRTR in
-        // this same reply supplies t3. Never combine an unrelated SR arrival
-        // with the latest RTT: SR queueing would be subtracted from video age.
-        if (report.reference_time && *report.reference_time != 0) {
-          const int64_t offset_us =
-              arrival_us - clock_->NtpToUtcTimeUs(*report.reference_time) -
-              *rtt / 2;
-          ice_transport_controller_->OnTransportClockOffset(offset_us, *rtt);
-          LOG_DEBUG("Transport timing: peer={} rtt_ms={} clock_offset_us={} "
-                    "calibrated=true", remote_user_id_, *rtt / 1000.0, offset_us);
-        } else {
-          LOG_DEBUG("Transport timing: peer={} rtt_ms={} calibrated=false",
-                    remote_user_id_, *rtt / 1000.0);
-        }
-      }
-    }
-  }
-  return true;
-}
-
 int IceTransport::DestroyIceTransmission() {
-  LOG_INFO("Destroy ICE transmission");
+  LOG_INFO("[{}->{}] Destroy ice transmission", user_id_, remote_user_id_);
   is_closed_ = true;
 
   if (on_ice_status_change_) {
@@ -938,18 +502,11 @@ int IceTransport::DestroyIceTransmission() {
     ice_io_statistics_->Stop();
   }
 
-  // Reject new RTP/RTCP writes before joining media workers. IceAgent::Send is
-  // explicitly non-blocking, so any in-flight writer leaves promptly and the
-  // controller can stop without waiting on libnice backpressure.
-  if (ice_agent_) {
-    ice_agent_->StopSending();
-  }
-
   if (ice_transport_controller_) {
     ice_transport_controller_->Destroy();
   }
 
-  return ice_agent_ ? ice_agent_->DestroyIceAgent() : 0;
+  return ice_agent_->DestroyIceAgent();
 }
 
 int IceTransport::SetTransmissionId(const std::string& transmission_id) {
@@ -959,7 +516,7 @@ int IceTransport::SetTransmissionId(const std::string& transmission_id) {
 }
 
 int IceTransport::JoinTransmission() {
-  LOG_INFO("Join transmission");
+  LOG_INFO("[{}] Join transmission", user_id_);
 
   if (use_trickle_ice_) {
     SendOffer();
@@ -974,142 +531,29 @@ int IceTransport::GatherCandidates() {
   if (ret < 0) {
     LOG_ERROR("Gather candidates failed");
   }
-  return ret;
+  return 0;
 }
 
 int IceTransport::SetRemoteSdp(const std::string& remote_sdp) {
-  const std::string remote_ufrag = GetIceUsername(remote_sdp);
-  if (remote_ufrag.empty()) {
-    LOG_ERROR("Remote SDP has no ICE username fragment");
-    return -1;
-  }
-  if (!remote_ice_username_.empty() && remote_ice_username_ != remote_ufrag) {
-    LOG_ERROR("Changed ICE credentials require a new ICE transport");
-    return -1;
-  }
   std::string media_stream_sdp = GetRemoteCapabilities(remote_sdp);
   if (media_stream_sdp.empty()) {
     LOG_ERROR("Set remote sdp failed due to negotiation failed");
     return -1;
   }
 
-  // Capability extraction keeps only the video section, while the extension
-  // can occur in any section of the full offer/answer.
-  if (SupportsRelayUpgrade(remote_sdp) &&
-      !SupportsRelayUpgrade(media_stream_sdp)) {
-    media_stream_sdp += "\r\n" + std::string(kRelayUpgradeAttribute) + "\r\n";
-  }
-  if (SupportsP2pEnhancement(remote_sdp) &&
-      !SupportsP2pEnhancement(media_stream_sdp)) {
-    media_stream_sdp += "\r\n" + std::string(kP2pEnhancementAttribute) + "\r\n";
-  }
-  if (HasIceAttribute(remote_sdp, kSrtpKeyLayoutAttribute) &&
-      !HasIceAttribute(media_stream_sdp, kSrtpKeyLayoutAttribute)) {
-    media_stream_sdp += "\r\n" + std::string(kSrtpKeyLayoutAttribute) + "\r\n";
-  }
-  media_stream_sdp = PreserveUdpPunchCapability(remote_sdp, media_stream_sdp);
-  if (ice_agent_->SetRemoteSdp(media_stream_sdp.c_str()) != 0) {
-    return -1;
-  }
-  remote_sdp_ = remote_sdp;
+  ice_agent_->SetRemoteSdp(media_stream_sdp.c_str());
   // LOG_INFO("[{}] set remote sdp", user_id_);
 
-  remote_ice_username_ = remote_ufrag;
-
-  auto pending_candidates = std::move(pending_remote_candidates_);
-  pending_remote_candidates_.clear();
-  for (const auto& candidate : pending_candidates) {
-    if (AddRemoteCandidate(candidate.sdp, candidate.ufrag) != 0) {
-      LOG_WARN("Failed to apply a queued remote ICE candidate");
-    }
-  }
-
+  remote_ice_username_ = GetIceUsername(media_stream_sdp);
   return 0;
-}
-
-int IceTransport::AddRemoteCandidate(const std::string& candidate_sdp,
-                                     const std::string& candidate_ufrag) {
-  auto signal = ParseIceCandidateSignal(candidate_sdp, candidate_ufrag);
-  if (!signal) {
-    LOG_WARN("Reject malformed ICE candidate signal");
-    return -1;
-  }
-
-  if (!signal->ufrag.empty() && !remote_ice_username_.empty() &&
-      signal->ufrag != remote_ice_username_) {
-    LOG_WARN("Ignoring ICE candidate from another ICE generation");
-    return 0;
-  }
-
-  if (remote_sdp_.empty()) {
-    for (const auto& pending : pending_remote_candidates_) {
-      if (pending.sdp == signal->sdp && pending.ufrag == signal->ufrag) return 0;
-    }
-    // Completion is queued in order with its generation, so a stale marker
-    // cannot overwrite the current generation's completion before SDP arrives.
-    if (pending_remote_candidates_.size() >= 256) {
-      LOG_WARN("Remote ICE candidate queue limit reached before SDP");
-      return -1;
-    }
-    pending_remote_candidates_.push_back(std::move(*signal));
-    return 0;
-  }
-
-  if (signal->complete()) return SetRemoteCandidateGatheringDone(signal->ufrag);
-  if (remote_gathering_done_) {
-    LOG_WARN("Ignore candidate received after end-of-candidates");
-    return 0;
-  }
-  if (!remote_candidate_keys_.insert(signal->sdp).second) {
-    return 0;
-  }
-
-  if (ice_agent_->AddRemoteCandidate(signal->sdp) != 0) {
-    remote_candidate_keys_.erase(signal->sdp);
-    return -1;
-  }
-
-  LOG_DEBUG("[{}->{}] added remote ICE candidate", user_id_, remote_user_id_);
-  return 0;
-}
-
-int IceTransport::SetRemoteCandidateGatheringDone(
-    const std::string& candidate_ufrag) {
-  if (!candidate_ufrag.empty() && !remote_ice_username_.empty() &&
-      candidate_ufrag != remote_ice_username_) {
-    LOG_WARN("Ignoring stale ICE gathering completion from another generation");
-    return 0;
-  }
-
-  if (remote_sdp_.empty()) {
-    return AddRemoteCandidate("", candidate_ufrag);
-  }
-
-  if (remote_gathering_done_) {
-    return 0;
-  }
-
-  const int result = ice_agent_->SetRemoteCandidateGatheringDone();
-  if (result == 0) {
-    remote_gathering_done_ = true;
-  }
-  return result;
 }
 
 int IceTransport::SendOffer() {
   local_sdp_ = ice_agent_->GenerateLocalSdp();
-  local_ice_username_ = GetIceUsername(local_sdp_);
-  AppendLocalCapabilitiesToOffer();
+  AppendLocalCapabilitiesToOffer(local_sdp_);
 
   if (enable_srtp_) {
     local_sdp_ = ice_agent_->AppendFingerprintLine(local_sdp_);
-  }
-  AppendAudioDataSrtpCapability();
-  if (direct_policy_.enabled() &&
-      !PrepareDirectSdp(local_sdp_, direct_policy_.local_address,
-                        DirectCandidateOrigin::Local)) {
-    if (direct_error_) direct_error_(MiniRtcDirectNetworkPolicyFailed);
-    return -1;
   }
 
   json message = {{"type", "offer"},
@@ -1117,39 +561,27 @@ int IceTransport::SendOffer() {
                   {"user_id", user_id_},
                   {"remote_user_id", remote_user_id_},
                   {"sdp", local_sdp_.c_str()}};
-  LOG_DEBUG("Generated offer SDP: {} bytes", local_sdp_.size());
+  LOG_INFO("Send offer with sdp:\n[\n{}]", local_sdp_.c_str());
   if (ice_ws_transport_) {
     ice_ws_transport_->Send(message.dump());
-    LOG_INFO("Sending offer");
+    LOG_INFO("[{}->{}] send offer", user_id_, remote_user_id_);
   }
   return 0;
 }
 
 int IceTransport::SendAnswer() {
   local_sdp_ = ice_agent_->GenerateLocalSdp();
-  local_ice_username_ = GetIceUsername(local_sdp_);
-  AppendLocalCapabilitiesToAnswer();
-
-  if (enable_srtp_) {
-    local_sdp_ = ice_agent_->AppendFingerprintLine(local_sdp_);
-  }
-  AppendAudioDataSrtpCapability();
-  if (direct_policy_.enabled() &&
-      !PrepareDirectSdp(local_sdp_, direct_policy_.local_address,
-                        DirectCandidateOrigin::Local)) {
-    if (direct_error_) direct_error_(MiniRtcDirectNetworkPolicyFailed);
-    return -1;
-  }
-
+  AppendLocalCapabilitiesToAnswer(local_sdp_);
+  local_sdp_ = ice_agent_->AppendFingerprintLine(local_sdp_);
   json message = {{"type", "answer"},
                   {"transmission_id", transmission_id_},
                   {"user_id", user_id_},
                   {"remote_user_id", remote_user_id_},
                   {"sdp", local_sdp_.c_str()}};
-  LOG_DEBUG("Generated answer SDP: {} bytes", local_sdp_.size());
+  LOG_INFO("Send answer with sdp:\n[\n{}]", local_sdp_.c_str());
   if (ice_ws_transport_) {
     ice_ws_transport_->Send(message.dump());
-    LOG_INFO("Sending answer");
+    LOG_INFO("[{}->{}] send answer", user_id_, remote_user_id_);
   }
 
   return 0;
@@ -1170,242 +602,246 @@ int IceTransport::AddDataStream(const std::string& stream_id, bool reliable) {
   return 0;
 }
 
-void IceTransport::AppendLocalSenderSsrcAttributes(
-    bool include_video_rtx, std::string& video_attributes,
-    std::string& audio_attributes, std::string& data_attributes) {
-  for (const auto& stream_id : video_stream_ids_) {
-    const uint32_t ssrc =
-        ice_transport_controller_->AddVideoSendChannel(stream_id);
-    video_senders_ssrc_[stream_id] = ssrc;
-    if (include_video_rtx) {
-      const uint32_t rtx_ssrc =
-          ice_transport_controller_->GetVideoRtxSsrc(stream_id);
-      video_attributes += BuildRtxSsrcAttributes(stream_id, ssrc, rtx_ssrc);
-    } else {
-      video_attributes +=
-          "a=ssrc:" + std::to_string(ssrc) + " name:" + stream_id + "\n";
+int IceTransport::AppendLocalCapabilitiesToOffer(
+    const std::string& remote_sdp) {
+  std::string preferred_video_pt;
+  std::string to_replace = "ICE/SDP";
+  std::string video_capabilities = "UDP/TLS/RTP/SAVPF ";
+  std::string audio_capabilities = "UDP/TLS/RTP/SAVPF 111";
+  std::string data_capabilities = "UDP/TLS/RTP/SAVPF 120 121";
+
+  switch (prefered_video_payload_type_) {
+    case rtp::PAYLOAD_TYPE::H264: {
+      preferred_video_pt = std::to_string(rtp::PAYLOAD_TYPE::H264);
+      video_capabilities += preferred_video_pt + " 97 98 99";
+      break;
+    }
+    case rtp::PAYLOAD_TYPE::AV1: {
+      preferred_video_pt = std::to_string(rtp::PAYLOAD_TYPE::AV1);
+      video_capabilities += preferred_video_pt + " 96 97 98";
+      break;
+    }
+    default: {
+      preferred_video_pt = std::to_string(rtp::PAYLOAD_TYPE::H264);
+      video_capabilities += preferred_video_pt + " 97 98 99";
+      break;
     }
   }
 
-  for (const auto& stream_id : audio_stream_ids_) {
-    const uint32_t ssrc =
-        ice_transport_controller_->AddAudioSendChannel(stream_id);
-    audio_senders_ssrc_[stream_id] = ssrc;
-    audio_attributes +=
+  std::size_t video_start = remote_sdp.find("m=video");
+  std::size_t video_end = remote_sdp.find("\n", video_start);
+  std::size_t audio_start = remote_sdp.find("m=audio");
+  std::size_t audio_end = remote_sdp.find("\n", audio_start);
+  std::size_t data_start = remote_sdp.find("m=data");
+  std::size_t data_end = remote_sdp.find("\n", data_start);
+
+  size_t pos = 0;
+  if (video_start != std::string::npos && video_end != std::string::npos) {
+    if ((pos = local_sdp_.find(to_replace, video_start)) != std::string::npos) {
+      local_sdp_.replace(pos, to_replace.length(), video_capabilities);
+      pos += video_capabilities.length();
+    }
+  }
+
+  if (audio_start != std::string::npos && audio_end != std::string::npos) {
+    if ((pos = local_sdp_.find(to_replace, audio_start)) != std::string::npos) {
+      local_sdp_.replace(pos, to_replace.length(), audio_capabilities);
+      pos += audio_capabilities.length();
+    }
+  }
+
+  if (data_start != std::string::npos && data_end != std::string::npos) {
+    if ((pos = local_sdp_.find(to_replace, data_start)) != std::string::npos) {
+      local_sdp_.replace(pos, to_replace.length(), data_capabilities);
+      pos += data_capabilities.length();
+    }
+  }
+
+  std::string video_ssrc_lines;
+  std::string audio_ssrc_lines;
+  std::string data_ssrc_lines;
+
+  for (auto& stream_id : video_stream_ids_) {
+    uint32_t ssrc = ice_transport_controller_->AddVideoSendChannel(stream_id);
+    video_senders_ssrc_[stream_id] = ssrc;
+    video_ssrc_lines +=
         "a=ssrc:" + std::to_string(ssrc) + " name:" + stream_id + "\n";
   }
 
-  for (const auto& [stream_id, reliable] : data_stream_ids_) {
-    const uint32_t ssrc =
+  for (auto& stream_id : audio_stream_ids_) {
+    uint32_t ssrc = ice_transport_controller_->AddAudioSendChannel(stream_id);
+    audio_senders_ssrc_[stream_id] = ssrc;
+    audio_ssrc_lines +=
+        "a=ssrc:" + std::to_string(ssrc) + " name:" + stream_id + "\n";
+  }
+
+  for (const auto& kv : data_stream_ids_) {
+    const std::string& stream_id = kv.first;
+    bool reliable = kv.second;
+    uint32_t ssrc =
         ice_transport_controller_->AddDataSendChannel(stream_id, reliable);
     data_senders_ssrc_[stream_id] = ssrc;
-    data_attributes +=
+    data_ssrc_lines +=
         "a=ssrc:" + std::to_string(ssrc) + " name:" + stream_id + "\n";
-    data_attributes += "a=x-reliable-data:" + std::to_string(ssrc) + " " +
+    data_ssrc_lines += "a=x-reliable-data:" + std::to_string(ssrc) + " " +
                        (reliable ? "1" : "0") + "\n";
   }
-}
 
-int IceTransport::AppendLocalCapabilitiesToOffer() {
-  // Older peers only inspect the first payload on the m-line. Retain a
-  // legacy codec there and signal the HEVC preference to upgraded peers.
-  const auto primary =
-      prefered_video_payload_type_ == rtp::AV1 ? rtp::AV1 : rtp::H264;
-  std::string video_capabilities =
-      "UDP/TLS/RTP/SAVPF " + std::to_string(primary);
-  for (int pt : support_video_payload_types_)
-    if (pt != primary) video_capabilities += " " + std::to_string(pt);
-  const bool offer_hevc =
-      std::find(support_video_payload_types_.begin(),
-                support_video_payload_types_.end(),
-                rtp::H265) != support_video_payload_types_.end();
-  video_capabilities += " " + std::to_string(rtp::RTX) + " 122";
-  if (offer_hevc) video_capabilities += " " + std::to_string(rtp::H265_RTX);
-  const std::string audio_capabilities = "UDP/TLS/RTP/SAVPF 111";
-  const std::string data_capabilities = "UDP/TLS/RTP/SAVPF 120 121";
+  auto insert_ssrc = [&](const std::string& media_tag,
+                         const std::string& ssrc_lines) {
+    size_t m_line_start = local_sdp_.find("m=" + media_tag);
+    if (m_line_start == std::string::npos) return;
 
-  video_abs_send_time_ext_id_ = rtp::kPreferredAbsoluteSendTimeExtensionId;
-  video_abs_recv_time_ext_id_ = rtp::kPreferredAbsoluteSendTimeExtensionId;
-  audio_abs_send_time_ext_id_ = rtp::kPreferredAbsoluteSendTimeExtensionId;
-  audio_abs_recv_time_ext_id_ = rtp::kPreferredAbsoluteSendTimeExtensionId;
+    size_t m_line_end = local_sdp_.find("\n", m_line_start);
+    if (m_line_end == std::string::npos) m_line_end = local_sdp_.length();
 
-  std::string video_ssrc_lines =
-      BuildLocalAbsoluteSendTimeExtmap({video_abs_send_time_ext_id_,
-                                        video_abs_recv_time_ext_id_}) +
-      BuildVideoTransportAttributes(primary, true, true, true, true);
-  if (offer_hevc) {
-    video_ssrc_lines += BuildVideoTransportAttributes(rtp::H265, true, true, true, false);
-    if (prefered_video_payload_type_ == rtp::H265)
-      video_ssrc_lines += "a=x-minirtc-prefer-h265\n";
-  }
-  std::string audio_ssrc_lines =
-      BuildLocalAbsoluteSendTimeExtmap({audio_abs_send_time_ext_id_,
-                                        audio_abs_recv_time_ext_id_});
-  video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n" +
-                      "a=rtpmap:122 x-minirtc-rs/90000\r\n";
-  audio_ssrc_lines += "a=fmtp:111 useinbandfec=1\r\n";
-  std::string data_ssrc_lines;
-  AppendLocalSenderSsrcAttributes(true, video_ssrc_lines, audio_ssrc_lines,
-                                  data_ssrc_lines);
+    size_t next_m_line = local_sdp_.find("\nm=", m_line_end);
+    if (next_m_line == std::string::npos) {
+      next_m_line = local_sdp_.length();
+    } else {
+      next_m_line += 1;  // skip '\n'
+    }
 
-  ConfigureMediaSection(local_sdp_, "video", video_capabilities,
-                        video_ssrc_lines);
-  ConfigureMediaSection(local_sdp_, "audio", audio_capabilities,
-                        audio_ssrc_lines);
-  ConfigureMediaSection(local_sdp_, "data", data_capabilities,
-                        data_ssrc_lines);
+    local_sdp_.insert(next_m_line, ssrc_lines);
+  };
+
+  insert_ssrc("video", video_ssrc_lines);
+  insert_ssrc("audio", audio_ssrc_lines);
+  insert_ssrc("data", data_ssrc_lines);
 
   return 0;
 }
 
-int IceTransport::AppendLocalCapabilitiesToAnswer() {
-  const std::string protocol = "UDP/TLS/RTP/SAVPF ";
-  const VideoTransportCapabilities remote_video_capabilities =
-      ParseVideoTransportCapabilities(GetMediaSection(remote_sdp_, "video"),
-                                      negotiated_video_pt_);
+int IceTransport::AppendLocalCapabilitiesToAnswer(
+    const std::string& local_sdp) {
+  local_sdp_ = local_sdp;
 
-  std::string negotiated_video_capability =
+  std::string to_replace = "ICE/SDP";
+  std::string protocol = "UDP/TLS/RTP/SAVPF ";
+
+  std::string negotiated_video_pt =
       protocol + std::to_string(negotiated_video_pt_);
-  if (remote_video_capabilities.rtx) {
-    negotiated_video_capability +=
-        " " + std::to_string(rtp::VideoRtxPayloadType(negotiated_video_pt_));
-  }
-  const bool fec_enabled =
-      remote_video_capabilities.rtx &&
-      SupportsRsFec(GetMediaSection(remote_sdp_, "video"));
-  if (fec_enabled) negotiated_video_capability += " 122";
-  const std::string negotiated_audio_pt =
+  std::string negotiated_audio_pt =
       protocol + std::to_string(negotiated_audio_pt_);
-  const std::string negotiated_data_pt =
+  std::string negotiated_data_pt =
       protocol + std::to_string(negotiated_data_pt_);
 
-  std::string video_ssrc_lines = BuildVideoTransportAttributes(
-      negotiated_video_pt_, remote_video_capabilities.rtx,
-      remote_video_capabilities.nack, remote_video_capabilities.fir,
-      remote_video_capabilities.reduced_size_rtcp);
-  video_ssrc_lines =
-      BuildLocalAbsoluteSendTimeExtmap({video_abs_send_time_ext_id_,
-                                        video_abs_recv_time_ext_id_}) +
-      video_ssrc_lines;
-  std::string audio_ssrc_lines =
-      BuildLocalAbsoluteSendTimeExtmap({audio_abs_send_time_ext_id_,
-                                        audio_abs_recv_time_ext_id_});
-  if (fec_enabled)
-    video_ssrc_lines += std::string(kFecSdpAttribute) + "\r\n" +
-                        "a=rtpmap:122 x-minirtc-rs/90000\r\n";
-  audio_ssrc_lines += "a=fmtp:111 useinbandfec=1\r\n";
+  std::string video_ssrc_lines;
+  std::string audio_ssrc_lines;
   std::string data_ssrc_lines;
-  AppendLocalSenderSsrcAttributes(remote_video_capabilities.rtx,
-                                  video_ssrc_lines, audio_ssrc_lines,
-                                  data_ssrc_lines);
+
+  for (auto& stream_id : video_stream_ids_) {
+    uint32_t ssrc = ice_transport_controller_->AddVideoSendChannel(stream_id);
+    video_senders_ssrc_[stream_id] = ssrc;
+    video_ssrc_lines +=
+        "a=ssrc:" + std::to_string(ssrc) + " name:" + stream_id + "\n";
+  }
+
+  for (auto& stream_id : audio_stream_ids_) {
+    uint32_t ssrc = ice_transport_controller_->AddAudioSendChannel(stream_id);
+    audio_senders_ssrc_[stream_id] = ssrc;
+    audio_ssrc_lines +=
+        "a=ssrc:" + std::to_string(ssrc) + " name:" + stream_id + "\n";
+  }
+
+  for (const auto& kv : data_stream_ids_) {
+    const std::string& stream_id = kv.first;
+    bool reliable = kv.second;
+    uint32_t ssrc =
+        ice_transport_controller_->AddDataSendChannel(stream_id, reliable);
+    data_senders_ssrc_[stream_id] = ssrc;
+    data_ssrc_lines +=
+        "a=ssrc:" + std::to_string(ssrc) + " name:" + stream_id + "\n";
+    data_ssrc_lines += "a=x-reliable-data:" + std::to_string(ssrc) + " " +
+                       (reliable ? "1" : "0") + "\n";
+  }
 
   if (ice_transport_controller_) {
     ice_transport_controller_->Create(
         offer_peer_, remote_user_id_, negotiated_video_pt_,
-        remote_video_capabilities.rtx, hardware_acceleration_,
-        native_video_output_, video_abs_send_time_ext_id_,
-        video_abs_recv_time_ext_id_, audio_abs_send_time_ext_id_,
-        audio_abs_recv_time_ext_id_,
-        on_receive_video_, on_receive_audio_, on_receive_data_, user_data_,
-        on_receive_encoded_video_, first_video_frame_);
+        hardware_acceleration_, on_receive_video_, on_receive_audio_,
+        on_receive_data_, user_data_);
+    ice_transport_controller_->Start();
   }
 
-  ConfigureMediaSection(local_sdp_, "video", negotiated_video_capability,
-                        video_ssrc_lines);
-  ConfigureMediaSection(local_sdp_, "audio", negotiated_audio_pt,
-                        audio_ssrc_lines);
-  ConfigureMediaSection(local_sdp_, "data", negotiated_data_pt,
-                        data_ssrc_lines);
+  auto replace_capability_and_insert_ssrc = [&](const std::string& media_tag,
+                                                const std::string& capability,
+                                                const std::string& ssrc_lines) {
+    size_t m_line_start = local_sdp_.find("m=" + media_tag);
+    if (m_line_start == std::string::npos) return;
+
+    size_t m_line_end = local_sdp_.find("\n", m_line_start);
+    if (m_line_end == std::string::npos) m_line_end = local_sdp_.length();
+
+    size_t replace_pos = local_sdp_.find(to_replace, m_line_start);
+    if (replace_pos != std::string::npos && replace_pos < m_line_end) {
+      local_sdp_.replace(replace_pos, to_replace.length(), capability);
+    }
+
+    size_t next_m_line = local_sdp_.find("\nm=", m_line_end);
+    if (next_m_line == std::string::npos) {
+      next_m_line = local_sdp_.length();
+    } else {
+      next_m_line += 1;  // skip '\n'
+    }
+
+    local_sdp_.insert(next_m_line, ssrc_lines);
+  };
+
+  replace_capability_and_insert_ssrc("video", negotiated_video_pt,
+                                     video_ssrc_lines);
+  replace_capability_and_insert_ssrc("audio", negotiated_audio_pt,
+                                     audio_ssrc_lines);
+  replace_capability_and_insert_ssrc("data", negotiated_data_pt,
+                                     data_ssrc_lines);
 
   return 0;
 }
 
 void IceTransport::ParseSsrcFromSdpAndRemove(
     std::string& sdp_block, std::map<std::string, uint32_t>& ssrc_map,
-    const std::string& media_type,
-    std::map<std::string, uint32_t>* rtx_ssrc_map) {
+    const std::string& media_type) {
   std::istringstream sdp_stream(sdp_block);
   std::string line;
   std::ostringstream new_sdp_block;
 
   std::map<uint32_t, std::string> ssrc_to_sender_id;
   std::map<uint32_t, bool> ssrc_to_reliable;
-  std::map<uint32_t, uint32_t> media_to_rtx_ssrc;
 
   while (std::getline(sdp_stream, line)) {
-    if (line.find("a=ssrc-group:") == 0 && media_type == "video") {
-      std::optional<RtxSsrcPair> pair = ParseRtxSsrcGroup(line);
-      if (pair.has_value()) {
-        media_to_rtx_ssrc[pair->media_ssrc] = pair->rtx_ssrc;
-      }
-    } else if (line.find("a=ssrc:") == 0) {
+    if (line.find("a=ssrc:") == 0) {
       size_t ssrc_pos = strlen("a=ssrc:");
       size_t space_pos = line.find(" ", ssrc_pos);
       if (space_pos == std::string::npos) continue;
 
       std::string ssrc_str = line.substr(ssrc_pos, space_pos - ssrc_pos);
-      const std::optional<uint32_t> parsed_ssrc = ParseUint32(ssrc_str);
-      if (!parsed_ssrc.has_value()) {
-        LOG_WARN("Ignoring invalid {} SSRC [{}]", media_type, ssrc_str);
-        continue;
-      }
-      const uint32_t ssrc = *parsed_ssrc;
+      uint32_t ssrc = std::stoul(ssrc_str);
 
       std::string attribute = line.substr(space_pos + 1);
       if (attribute.find("name:") == 0) {
         std::string sender_id = attribute.substr(strlen("name:"));
-        if (!sender_id.empty() && sender_id.back() == '\r') {
-          sender_id.pop_back();
-        }
+        ssrc_map[sender_id] = ssrc;
         ssrc_to_sender_id[ssrc] = sender_id;
+        if (media_type == "video") {
+          remote_video_stream_ids_.push_back(sender_id);
+        } else if (media_type == "audio") {
+          remote_audio_stream_ids_.push_back(sender_id);
+        } else if (media_type == "data") {
+          remote_data_stream_ids_.push_back(sender_id);
+        }
       }
     } else if (line.find("a=x-reliable-data:") == 0 && media_type == "data") {
       size_t prefix_len = strlen("a=x-reliable-data:");
       size_t space_pos = line.find(" ", prefix_len);
       if (space_pos != std::string::npos) {
         std::string ssrc_str = line.substr(prefix_len, space_pos - prefix_len);
-        const std::optional<uint32_t> parsed_ssrc = ParseUint32(ssrc_str);
-        if (!parsed_ssrc.has_value()) {
-          LOG_WARN("Ignoring invalid data SSRC [{}]", ssrc_str);
-          continue;
-        }
-        const std::string value_str = Trim(line.substr(space_pos + 1));
-        ssrc_to_reliable[*parsed_ssrc] = value_str == "1";
+        std::string value_str = line.substr(space_pos + 1);
+        uint32_t ssrc = std::stoul(ssrc_str);
+        bool reliable = (value_str == "1");
+        ssrc_to_reliable[ssrc] = reliable;
       }
     } else {
       new_sdp_block << line << "\n";
-    }
-  }
-
-  std::set<uint32_t> rtx_ssrcs;
-  for (const auto& mapping : media_to_rtx_ssrc) {
-    rtx_ssrcs.insert(mapping.second);
-  }
-
-  for (const auto& [ssrc, sender_id] : ssrc_to_sender_id) {
-    if (media_type == "video" && rtx_ssrcs.find(ssrc) != rtx_ssrcs.end()) {
-      continue;
-    }
-    if (sender_id.empty()) {
-      continue;
-    }
-    ssrc_map[sender_id] = ssrc;
-    if (media_type == "video") {
-      remote_video_stream_ids_.push_back(sender_id);
-    } else if (media_type == "audio") {
-      remote_audio_stream_ids_.push_back(sender_id);
-    } else if (media_type == "data") {
-      remote_data_stream_ids_.push_back(sender_id);
-    }
-  }
-
-  if (media_type == "video" && rtx_ssrc_map) {
-    for (const auto& [media_ssrc, rtx_ssrc] : media_to_rtx_ssrc) {
-      auto sender_it = ssrc_to_sender_id.find(media_ssrc);
-      if (sender_it != ssrc_to_sender_id.end() &&
-          !sender_it->second.empty()) {
-        (*rtx_ssrc_map)[sender_it->second] = rtx_ssrc;
-      }
     }
   }
 
@@ -1423,52 +859,7 @@ void IceTransport::ParseSsrcFromSdpAndRemove(
   sdp_block = new_sdp_block.str();
 }
 
-void IceTransport::AppendAudioDataSrtpCapability() {
-  // Offers advertise support; answers confirm only a mutually supported mode.
-  if (enable_srtp_ && (offer_peer_ || audio_data_srtp_enabled_)) {
-    local_sdp_ += std::string(kAudioDataSrtpAttribute) + "\r\n";
-  }
-}
-
-bool IceTransport::NegotiateSrtp(const std::string& remote_sdp,
-                                bool remote_has_fingerprint) {
-  const auto capability = ParseAudioDataSrtpCapability(remote_sdp);
-  if (!capability.has_value()) {
-    LOG_ERROR("Invalid audio/data SRTP capability");
-    return false;
-  }
-  const bool enable_srtp = enable_srtp_ && remote_has_fingerprint;
-  const bool audio_data_srtp = enable_srtp && *capability;
-  if (direct_policy_.enabled() && (!enable_srtp || !audio_data_srtp)) {
-    if (direct_error_) direct_error_(MiniRtcDirectRequiredCryptoUnsupported);
-    return false;
-  }
-  if (remote_capabilities_got_) {
-    if (enable_srtp != enable_srtp_ ||
-        audio_data_srtp != audio_data_srtp_enabled_) {
-      LOG_ERROR("Changed SRTP protection mode requires a new ICE transport");
-      return false;
-    }
-    return true;
-  }
-
-  enable_srtp_ = enable_srtp;
-  audio_data_srtp_enabled_ = audio_data_srtp;
-  if (ice_transport_controller_) {
-    ice_transport_controller_->SetSrtpEnabled(enable_srtp_);
-    ice_transport_controller_->SetAudioDataSrtpEnabled(audio_data_srtp_enabled_);
-  }
-  if (enable_srtp_ && !audio_data_srtp_enabled_) {
-    LOG_INFO("Peer uses legacy SRTP: video encrypted, audio/data plaintext");
-  }
-  return true;
-}
-
 std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
-  const auto fingerprints = SplitIceFingerprint(remote_sdp);
-  if (!fingerprints) return {};
-  // Read the complete SDP before audio/data sections are removed for libnice.
-  if (!NegotiateSrtp(remote_sdp, !fingerprints->fingerprint.empty())) return {};
   std::string media_stream_sdp;
 
   std::size_t video_start = remote_sdp.find("m=video");
@@ -1479,9 +870,10 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
   std::size_t end_of_sdp = remote_sdp.length();
 
   std::map<std::string, uint32_t> video_ssrc_map;
-  std::map<std::string, uint32_t> video_rtx_ssrc_map;
   std::map<std::string, uint32_t> audio_ssrc_map;
   std::map<std::string, uint32_t> data_ssrc_map;
+
+  std::string fingerprint_line;
 
   if (video_start != std::string::npos) {
     std::size_t video_end = std::min(
@@ -1490,10 +882,8 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
          candidate_start != std::string::npos ? candidate_start : end_of_sdp});
     std::string video_sdp =
         remote_sdp.substr(video_start, video_end - video_start);
-    ParseSsrcFromSdpAndRemove(video_sdp, video_ssrc_map, "video",
-                              &video_rtx_ssrc_map);
+    ParseSsrcFromSdpAndRemove(video_sdp, video_ssrc_map, "video");
     video_receivers_ssrc_ = video_ssrc_map;
-    video_receivers_rtx_ssrc_ = video_rtx_ssrc_map;
     media_stream_sdp += video_sdp;
   }
 
@@ -1521,64 +911,27 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
     media_stream_sdp += remote_sdp.substr(candidate_start);
   }
 
-  // Preserve both fingerprints from the full SDP even when their media
-  // section is discarded, and validate duplicates before normalizing them.
-  const auto media_fingerprints = SplitIceFingerprint(media_stream_sdp);
-  if (!media_fingerprints) return {};
-  media_stream_sdp = media_fingerprints->sdp;
-  if (!fingerprints->fingerprint.empty()) {
-    media_stream_sdp +=
-        "a=fingerprint:sha-256 " + fingerprints->fingerprint + "\r\n";
-  }
-  if (!fingerprints->punch_fingerprint.empty()) {
-    media_stream_sdp += std::string(kUdpPunchFingerprintAttribute) +
-                        "sha-256 " + fingerprints->punch_fingerprint + "\r\n";
+  std::size_t fingerprint_pos = remote_sdp.rfind("a=fingerprint");
+  if (fingerprint_pos != std::string::npos) {
+    std::string fingerprint_line = remote_sdp.substr(fingerprint_pos);
+    std::size_t newline_pos = fingerprint_line.find('\n');
+    if (newline_pos != std::string::npos) {
+      fingerprint_line = fingerprint_line.substr(0, newline_pos);
+    }
+
+    if (!media_stream_sdp.empty() && media_stream_sdp.back() == '\n') {
+      media_stream_sdp += fingerprint_line;
+    } else {
+      media_stream_sdp += "\n" + fingerprint_line;
+    }
+  } else {
+    enable_srtp_ = false;
   }
 
   if (!remote_capabilities_got_) {
-    const AbsoluteSendTimeExtensionIds video_extension_ids =
-        GetAbsoluteSendTimeExtensionIds(remote_sdp, "video");
-    const AbsoluteSendTimeExtensionIds audio_extension_ids =
-        GetAbsoluteSendTimeExtensionIds(remote_sdp, "audio");
-    video_abs_send_time_ext_id_ = video_extension_ids.send_id;
-    video_abs_recv_time_ext_id_ = video_extension_ids.recv_id;
-    audio_abs_send_time_ext_id_ = audio_extension_ids.send_id;
-    audio_abs_recv_time_ext_id_ = audio_extension_ids.recv_id;
-    if (offer_peer_) {
-      const bool video_id_changed =
-          (video_abs_send_time_ext_id_.has_value() &&
-           *video_abs_send_time_ext_id_ !=
-               rtp::kPreferredAbsoluteSendTimeExtensionId) ||
-          (video_abs_recv_time_ext_id_.has_value() &&
-           *video_abs_recv_time_ext_id_ !=
-               rtp::kPreferredAbsoluteSendTimeExtensionId);
-      if (video_id_changed) {
-        LOG_WARN("Answer remapped offered video Absolute Send Time id");
-        video_abs_send_time_ext_id_.reset();
-        video_abs_recv_time_ext_id_.reset();
-      }
-      const bool audio_id_changed =
-          (audio_abs_send_time_ext_id_.has_value() &&
-           *audio_abs_send_time_ext_id_ !=
-               rtp::kPreferredAbsoluteSendTimeExtensionId) ||
-          (audio_abs_recv_time_ext_id_.has_value() &&
-           *audio_abs_recv_time_ext_id_ !=
-               rtp::kPreferredAbsoluteSendTimeExtensionId);
-      if (audio_id_changed) {
-        LOG_WARN("Answer remapped offered audio Absolute Send Time id");
-        audio_abs_send_time_ext_id_.reset();
-        audio_abs_recv_time_ext_id_.reset();
-      }
-    }
-
     for (const auto& entry : video_receivers_ssrc_) {
-      uint32_t rtx_ssrc = 0;
-      auto rtx_it = video_receivers_rtx_ssrc_.find(entry.first);
-      if (rtx_it != video_receivers_rtx_ssrc_.end()) {
-        rtx_ssrc = rtx_it->second;
-      }
-      ice_transport_controller_->AddVideoReceiveChannel(
-          entry.first, entry.second, rtx_ssrc);
+      ice_transport_controller_->AddVideoReceiveChannel(entry.first,
+                                                        entry.second);
     }
     for (const auto& entry : audio_receivers_ssrc_) {
       ice_transport_controller_->AddAudioReceiveChannel(entry.first,
@@ -1598,27 +951,12 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
     if (!NegotiateAudioPayloadType(remote_sdp)) return std::string();
     if (!NegotiateDataPayloadType(remote_sdp)) return std::string();
 
-    if (ice_transport_controller_) {
-      const auto video_section = GetMediaSection(remote_sdp, "video");
-      ice_transport_controller_->SetFecEnabled(
-          SupportsRsFec(video_section) &&
-              ParseVideoTransportCapabilities(video_section,
-                                              negotiated_video_pt_)
-                  .rtx,
-          SupportsOpusFec(GetMediaSection(remote_sdp, "audio")));
-    }
     if (ice_transport_controller_ && offer_peer_) {
-      const VideoTransportCapabilities remote_video_capabilities =
-          ParseVideoTransportCapabilities(
-              GetMediaSection(remote_sdp, "video"), negotiated_video_pt_);
       ice_transport_controller_->Create(
           offer_peer_, remote_user_id_, negotiated_video_pt_,
-          remote_video_capabilities.rtx, hardware_acceleration_,
-          native_video_output_, video_abs_send_time_ext_id_,
-          video_abs_recv_time_ext_id_, audio_abs_send_time_ext_id_,
-          audio_abs_recv_time_ext_id_,
-          on_receive_video_, on_receive_audio_, on_receive_data_, user_data_,
-        on_receive_encoded_video_, first_video_frame_);
+          hardware_acceleration_, on_receive_video_, on_receive_audio_,
+          on_receive_data_, user_data_);
+      ice_transport_controller_->Start();
     }
 
     remote_capabilities_got_ = true;
@@ -1628,45 +966,75 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
 }
 
 bool IceTransport::NegotiateVideoPayloadType(const std::string& remote_sdp) {
-  std::istringstream section(GetMediaSection(remote_sdp, "video"));
-  std::string line;
-  std::getline(section, line);
-  std::istringstream media(line);
-  std::string tag, port, protocol;
-  media >> tag >> port >> protocol;
-  const std::string hevc_mapping =
-      "a=rtpmap:" + std::to_string(rtp::H265) + " H265/90000";
-  bool mapped_hevc = false;
-  bool remote_prefers_hevc = false;
-  while (std::getline(section, line)) {
-    line = Trim(line);
-    mapped_hevc |= line == hevc_mapping;
-    remote_prefers_hevc |= line == "a=x-minirtc-prefer-h265";
+  std::string remote_video_capabilities;
+  std::string local_video_capabilities;
+  std::string remote_prefered_video_pt;
+
+  std::size_t start =
+      remote_sdp.find("m=video") + std::string("m=video").length();
+  if (start != std::string::npos) {
+    std::size_t end = remote_sdp.find("\n", start);
+    std::string::size_type pos1 = remote_sdp.find(' ', start);
+    std::string::size_type pos2 = remote_sdp.find(' ', pos1 + 1);
+    std::string::size_type pos3 = remote_sdp.find(' ', pos2 + 1);
+    if (end != std::string::npos && pos1 != std::string::npos &&
+        pos2 != std::string::npos && pos3 != std::string::npos) {
+      remote_video_capabilities = remote_sdp.substr(pos3 + 1, end - pos3 - 1);
+    }
+  }
+  LOG_INFO("remote video capabilities [{}]", remote_video_capabilities.c_str());
+
+  for (size_t index = 0; index < support_video_payload_types_.size(); ++index) {
+    if (index == support_video_payload_types_.size() - 1) {
+      local_video_capabilities +=
+          std::to_string(support_video_payload_types_[index]);
+    } else {
+      local_video_capabilities +=
+          std::to_string(support_video_payload_types_[index]) + " ";
+    }
+  }
+  LOG_INFO("local video capabilities [{}]", local_video_capabilities.c_str());
+
+  std::size_t prefered_pt_start = 0;
+
+  while (prefered_pt_start <= remote_video_capabilities.length()) {
+    std::size_t prefered_pt_end =
+        remote_video_capabilities.find(' ', prefered_pt_start);
+    if (prefered_pt_end != std::string::npos) {
+      remote_prefered_video_pt =
+          remote_video_capabilities.substr(0, prefered_pt_end);
+    } else {
+      remote_prefered_video_pt = remote_video_capabilities;
+    }
+
+    remote_prefered_video_pt_ =
+        (rtp::PAYLOAD_TYPE)(atoi(remote_prefered_video_pt.c_str()));
+
+    bool is_support_this_video_pt =
+        std::find(support_video_payload_types_.begin(),
+                  support_video_payload_types_.end(),
+                  remote_prefered_video_pt_) !=
+        support_video_payload_types_.end();
+
+    if (is_support_this_video_pt) {
+      negotiated_video_pt_ = (rtp::PAYLOAD_TYPE)remote_prefered_video_pt_;
+      break;
+    } else {
+      if (prefered_pt_end != std::string::npos) {
+        prefered_pt_start = prefered_pt_end + 1;
+      } else {
+        break;
+      }
+    }
   }
 
-  std::vector<int> common;
-  std::string value;
-  while (media >> value) {
-    const auto pt = ParseUint32(value);
-    if (!pt || *pt > 127 || (*pt == rtp::H265 && !mapped_hevc)) continue;
-    if (std::find(support_video_payload_types_.begin(),
-                  support_video_payload_types_.end(),
-                  *pt) != support_video_payload_types_.end())
-      common.push_back(*pt);
-  }
-  if (common.empty()) {
-    LOG_ERROR("No common video payload type");
+  if (negotiated_video_pt_ == rtp::PAYLOAD_TYPE::UNDEFINED) {
+    LOG_ERROR("Negotiate video pt failed");
     return false;
+  } else {
+    LOG_INFO("negotiated video pt [{}]", (int)negotiated_video_pt_);
+    return true;
   }
-  const bool prefer_hevc =
-      remote_prefers_hevc ||
-      (prefered_video_payload_type_ == rtp::H265 && common.front() != rtp::AV1);
-  negotiated_video_pt_ = static_cast<rtp::PAYLOAD_TYPE>(common.front());
-  if (prefer_hevc &&
-      std::find(common.begin(), common.end(), rtp::H265) != common.end())
-    negotiated_video_pt_ = rtp::H265;
-  LOG_INFO("negotiated video pt [{}]", static_cast<int>(negotiated_video_pt_));
-  return true;
 }
 
 bool IceTransport::NegotiateAudioPayloadType(const std::string& remote_sdp) {
@@ -1685,7 +1053,7 @@ bool IceTransport::NegotiateAudioPayloadType(const std::string& remote_sdp) {
       remote_audio_capabilities = remote_sdp.substr(pos3 + 1, end - pos3 - 1);
     }
   }
-  LOG_DEBUG("remote audio capabilities [{}]", remote_audio_capabilities.c_str());
+  LOG_INFO("remote audio capabilities [{}]", remote_audio_capabilities.c_str());
 
   std::size_t prefered_pt_start = 0;
 
@@ -1745,7 +1113,7 @@ bool IceTransport::NegotiateDataPayloadType(const std::string& remote_sdp) {
       remote_data_capabilities = remote_sdp.substr(pos3 + 1, end - pos3 - 1);
     }
   }
-  LOG_DEBUG("remote data capabilities [{}]", remote_data_capabilities.c_str());
+  LOG_INFO("remote data capabilities [{}]", remote_data_capabilities.c_str());
 
   std::size_t prefered_pt_start = 0;
 
@@ -1793,12 +1161,12 @@ std::vector<rtp::PAYLOAD_TYPE> IceTransport::GetNegotiatedCapabilities() {
   return {negotiated_video_pt_, negotiated_audio_pt_, negotiated_data_pt_};
 }
 
-int IceTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
+int IceTransport::SendVideoFrame(const XVideoFrame* video_frame,
                                  const std::string& stream_name) {
-  if (!component_state_tracker_.IsUsable()) {
-    const NiceComponentState state = state_.load();
+  if (state_ != NICE_COMPONENT_STATE_CONNECTED &&
+      state_ != NICE_COMPONENT_STATE_READY) {
     LOG_ERROR("Ice is not connected, state = [{}]",
-              nice_component_state_to_string(state));
+              nice_component_state_to_string(state_));
     return -2;
   }
 
@@ -1809,61 +1177,17 @@ int IceTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
   return -1;
 }
 
-int IceTransport::RequestVideoKeyFrame(const std::string& stream_name) {
-  if (!ice_transport_controller_) {
-    return -1;
-  }
-
-  ice_transport_controller_->FullIntraRequest(stream_name);
-  return 0;
-}
-
-int IceTransport::UpdateVideoBitrateLimit(int max_bitrate_bps) {
-  return ice_transport_controller_ ? ice_transport_controller_->UpdateVideoBitrateLimit(max_bitrate_bps) : -1;
-}
-
-int IceTransport::SetVideoSendPaused(bool paused) {
-  return ice_transport_controller_
-             ? ice_transport_controller_->SetVideoSendPaused(paused) : -1;
-}
-
-int IceTransport::SetAudioSendPaused(bool paused) {
-  return ice_transport_controller_
-             ? ice_transport_controller_->SetAudioSendPaused(paused) : -1;
-}
-
-int IceTransport::UpdateVideoResolution(int width, int height) {
-  return ice_transport_controller_ ? ice_transport_controller_->UpdateVideoResolution(width, height) : -1;
-}
-
-int IceTransport::UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rate,
-                                      MiniRtcVideoDegradationPreference preference) {
-  return ice_transport_controller_
-             ? ice_transport_controller_->UpdateVideoSettings(
-                   quality, frame_rate, preference)
-             : -1;
-}
-
-int IceTransport::RequestAllVideoKeyFrames() {
-  if (!ice_transport_controller_) {
-    return -1;
-  }
-
-  ice_transport_controller_->FullIntraRequestAllVideoStreams();
-  return 0;
-}
-
-int IceTransport::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
+int IceTransport::SendAudioFrame(const char* data, size_t size,
                                  const std::string& stream_name) {
-  if (!component_state_tracker_.IsUsable()) {
-    const NiceComponentState state = state_.load();
+  if (state_ != NICE_COMPONENT_STATE_CONNECTED &&
+      state_ != NICE_COMPONENT_STATE_READY) {
     LOG_ERROR("Ice is not connected, state = [{}]",
-              nice_component_state_to_string(state));
+              nice_component_state_to_string(state_));
     return -2;
   }
 
   if (ice_transport_controller_) {
-    return ice_transport_controller_->SendAudio(audio_frame, stream_name);
+    return ice_transport_controller_->SendAudio(data, size, stream_name);
   }
 
   return -1;
@@ -1871,10 +1195,10 @@ int IceTransport::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
 
 int IceTransport::SendDataFrame(const char* data, size_t size,
                                 const std::string& stream_name) {
-  if (!component_state_tracker_.IsUsable()) {
-    const NiceComponentState state = state_.load();
+  if (state_ != NICE_COMPONENT_STATE_CONNECTED &&
+      state_ != NICE_COMPONENT_STATE_READY) {
     LOG_ERROR("Ice is not connected, state = [{}]",
-              nice_component_state_to_string(state));
+              nice_component_state_to_string(state_));
     return -2;
   }
 
@@ -1887,10 +1211,10 @@ int IceTransport::SendDataFrame(const char* data, size_t size,
 
 int IceTransport::SendReliableDataFrame(const char* data, size_t size,
                                         const std::string& stream_name) {
-  if (!component_state_tracker_.IsUsable()) {
-    const NiceComponentState state = state_.load();
+  if (state_ != NICE_COMPONENT_STATE_CONNECTED &&
+      state_ != NICE_COMPONENT_STATE_READY) {
     LOG_ERROR("Ice is not connected, state = [{}]",
-              nice_component_state_to_string(state));
+              nice_component_state_to_string(state_));
     return -2;
   }
 
@@ -1902,7 +1226,7 @@ int IceTransport::SendReliableDataFrame(const char* data, size_t size,
 }
 
 uint8_t IceTransport::CheckIsRtpPacket(const char* buffer, size_t size) {
-  if (size < kFixedHeaderSize) {
+  if (size < 2) {
     return 0;
   }
 
@@ -1918,12 +1242,9 @@ uint8_t IceTransport::CheckIsRtpPacket(const char* buffer, size_t size) {
   // Debug: log unexpected PT values that might be KCP packets
   if (payload_type == 69 || (payload_type >= 100 && payload_type <= 127 &&
                              payload_type != rtp::PAYLOAD_TYPE::H264 &&
-                             payload_type != rtp::H265 && payload_type != rtp::H265 - 1 &&
-                             payload_type != rtp::H265_RTX &&
                              payload_type != rtp::PAYLOAD_TYPE::AV1 &&
                              payload_type != rtp::PAYLOAD_TYPE::OPUS &&
                              payload_type != rtp::PAYLOAD_TYPE::RTX &&
-                             payload_type != rtp::PAYLOAD_TYPE::RS_FEC &&
                              payload_type != rtp::PAYLOAD_TYPE::DATA &&
                              payload_type != rtp::PAYLOAD_TYPE::KCP)) {
     LOG_ERROR(
@@ -1934,16 +1255,13 @@ uint8_t IceTransport::CheckIsRtpPacket(const char* buffer, size_t size) {
   }
 
   if (payload_type == rtp::PAYLOAD_TYPE::H264 ||
-      payload_type == rtp::H265 || payload_type == rtp::H265_RTX ||
       payload_type == rtp::PAYLOAD_TYPE::AV1 ||
       payload_type == rtp::PAYLOAD_TYPE::OPUS ||
       payload_type == rtp::PAYLOAD_TYPE::RTX ||
-      payload_type == rtp::PAYLOAD_TYPE::RS_FEC ||
       payload_type == rtp::PAYLOAD_TYPE::DATA ||
       payload_type == rtp::PAYLOAD_TYPE::KCP) {
     return payload_type;
   } else if (payload_type == rtp::PAYLOAD_TYPE::H264 - 1 ||
-             payload_type == rtp::H265 - 1 ||
              payload_type == rtp::PAYLOAD_TYPE::AV1 - 1 ||
              payload_type == rtp::PAYLOAD_TYPE::OPUS - 1) {
     return payload_type;
@@ -1982,9 +1300,12 @@ uint8_t IceTransport::CheckIsVideoPacket(const char* buffer, size_t size) {
 
   uint8_t pt = buffer[1] & 0x7F;
   if (rtp::PAYLOAD_TYPE::H264 == pt || (rtp::PAYLOAD_TYPE::H264 - 1) == pt ||
-      rtp::PAYLOAD_TYPE::RS_FEC == pt || rtp::PAYLOAD_TYPE::AV1 == pt ||
-      pt == rtp::H265 || pt == rtp::H265 - 1 || pt == rtp::H265_RTX ||
-      (rtp::PAYLOAD_TYPE::AV1 - 1) == pt || rtp::PAYLOAD_TYPE::RTX == pt) {
+      rtp::PAYLOAD_TYPE::H264_FEC_SOURCE == pt ||
+      (rtp::PAYLOAD_TYPE::H264_FEC_SOURCE - 1) == pt ||
+      rtp::PAYLOAD_TYPE::H264_FEC_REPAIR == pt ||
+      (rtp::PAYLOAD_TYPE::H264_FEC_REPAIR - 1) == pt ||
+      rtp::PAYLOAD_TYPE::AV1 == pt || (rtp::PAYLOAD_TYPE::AV1 - 1) == pt ||
+      rtp::PAYLOAD_TYPE::RTX == pt) {
     return pt;
   } else {
     return 0;

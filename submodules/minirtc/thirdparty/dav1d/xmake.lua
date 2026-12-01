@@ -3,11 +3,7 @@ package("dav1d")
     set_description("dav1d is a new AV1 cross-platform decoder, open-source, and focused on speed, size and correctness.")
     set_license("BSD-2-Clause")
 
-    -- Prefer the checksum-verified release archive; keep Git mirrors as
-    -- fallbacks so a VideoLAN GitLab outage does not block clean builds.
-    add_urls("https://downloads.videolan.org/pub/videolan/dav1d/$(version)/dav1d-$(version).tar.xz",
-             "https://github.com/videolan/dav1d.git",
-             "https://code.videolan.org/videolan/dav1d.git")
+    add_urls("https://code.videolan.org/videolan/dav1d.git")
 
     add_versions("1.4.3", "42fe524bcc82ea3a830057178faace22923a79bad3d819a4962d8cfc54c36f19")
     add_versions("1.1.0", "fb57aae7875f28c30fb3dbae4a3683d27e2f91dde09ce5c60c22cef9bc58dfd1")
@@ -15,12 +11,12 @@ package("dav1d")
 
     add_configs("tools", {description = "Build tools", default = false, type = "boolean"})
 
-    add_deps("nasm~host", "meson~host", "ninja~host", {host = true})
+    add_deps("nasm", "meson", "ninja")
     if is_plat("linux", "bsd") then
         add_syslinks("pthread", "dl")
     end
 
-    on_install("!wasm", function (package)
+    on_install("!android and !wasm", function (package)
         import("package.tools.meson")
 
         local configs = {"-Denable_tests=false"}
@@ -31,10 +27,6 @@ package("dav1d")
         end
 
         local opt = {}
-        if package:is_plat("harmony") then
-            opt.host_machine = "system = 'linux'\ncpu_family = 'aarch64'\ncpu = 'aarch64'\nendian = 'little'"
-            opt.cflags = "-D_GNU_SOURCE"
-        end
         opt.envs = meson.buildenvs(package)
         -- add gas-preprocessor to PATH
         if package:is_plat("windows") and package:is_arch("arm.*") then
