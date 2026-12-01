@@ -1,0 +1,75 @@
+name: build-custom
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+
+      - name: Configure
+        run: xmake f -c -y -m release --plat=windows --arch=x64 --CROSSDESK_VERSION=1.7.7-custom
+
+      - name: Build
+        run: xmake b -vy crossdesk
+
+      - name: Collect artifacts
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Get-ChildItem -Path build -Recurse -Filter crossdesk.exe | Copy-Item -Destination out
+          Get-ChildItem out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crossdesk-win-x64
+          path: out/**
+
+  android:
+    name: Android arm64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android NDK
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> $GITHUB_ENV
+          echo "NDK=$ANDROID_NDK_LATEST_HOME" >> $GITHUB_ENV
+
+      - name: Setup xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+
+      - name: Configure
+        run: |
+          xmake plugin --install=android || true
+          xmake f -c -y -m release --plat=android --arch=arm64 --ndk=$ANDROID_NDK_LATEST_HOME --CROSSDESK_VERSION=1.7.7-custom
+
+      - name: Build
+        run: xmake b -vy crossdesk
+
+      - name: Collect so
+        run: |
+          mkdir -p out
+          find build -name "*.so" -exec cp {} out/ \;
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crossdesk-android-arm64-so
+          path: out/**
