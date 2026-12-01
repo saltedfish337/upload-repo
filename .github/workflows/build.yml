@@ -30,16 +30,36 @@ jobs:
           key: xmake-win-${{ hashFiles('xmake.lua', 'submodules/minirtc/xmake.lua') }}
           restore-keys: xmake-win-
 
-      - name: Prefetch libsrtp (tag is v2.7.0, repo asks for 2.7.0)
+      - name: Prefetch flaky sources (upstream tag naming / GitHub 618s)
         shell: bash
+        continue-on-error: true
         run: |
           mkdir -p pkgdir
-          curl -fsSL -o pkgdir/libsrtp-2.7.0.tar.gz https://github.com/cisco/libsrtp/archive/refs/tags/v2.7.0.tar.gz
-          cp pkgdir/libsrtp-2.7.0.tar.gz pkgdir/2.7.0.tar.gz
+          fetch() {
+            local name="$1" url="$2"
+            for i in 1 2 3 4; do
+              if curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 300 -o "pkgdir/$name" "$url"; then
+                echo "OK $name"; return 0
+              fi
+              echo "retry $i for $name"; sleep 5
+            done
+            echo "WARN failed $name"
+          }
+          fetch libsrtp-2.7.0.tar.gz https://github.com/cisco/libsrtp/archive/refs/tags/v2.7.0.tar.gz
+          fetch pcre2-10.47.tar.gz  https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.47/pcre2-10.47.tar.gz
+          cp -f pkgdir/libsrtp-2.7.0.tar.gz pkgdir/2.7.0.tar.gz 2>/dev/null || true
           xmake g --pkg_searchdirs="$(pwd)/pkgdir"
-
-      - name: Configure
-        run: xmake f -c -y -m release --plat=windows --arch=x64 --CROSSDESK_VERSION=1.7.7-custom -v
+      - name: Configure (retry x3)
+        shell: bash
+        run: |
+          for i in 1 2 3; do
+            echo "=== configure attempt $i ==="
+            if xmake f -c -y -m release --plat=windows --arch=x64 --CROSSDESK_VERSION=1.7.7-custom; then
+              echo "configure ok"; exit 0
+            fi
+            sleep 5
+          done
+          echo "configure failed after retries"; exit 1
 
       - name: Build
         run: xmake b -vy crossdesk
@@ -92,15 +112,35 @@ jobs:
           key: xmake-linux-${{ hashFiles('xmake.lua', 'submodules/minirtc/xmake.lua') }}
           restore-keys: xmake-linux-
 
-      - name: Prefetch libsrtp (tag is v2.7.0, repo asks for 2.7.0)
+      - name: Prefetch flaky sources (upstream tag naming / GitHub 618s)
+        shell: bash
+        continue-on-error: true
         run: |
           mkdir -p pkgdir
-          curl -fsSL -o pkgdir/libsrtp-2.7.0.tar.gz https://github.com/cisco/libsrtp/archive/refs/tags/v2.7.0.tar.gz
-          cp pkgdir/libsrtp-2.7.0.tar.gz pkgdir/2.7.0.tar.gz
+          fetch() {
+            local name="$1" url="$2"
+            for i in 1 2 3 4; do
+              if curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 300 -o "pkgdir/$name" "$url"; then
+                echo "OK $name"; return 0
+              fi
+              echo "retry $i for $name"; sleep 5
+            done
+            echo "WARN failed $name"
+          }
+          fetch libsrtp-2.7.0.tar.gz https://github.com/cisco/libsrtp/archive/refs/tags/v2.7.0.tar.gz
+          fetch pcre2-10.47.tar.gz  https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.47/pcre2-10.47.tar.gz
+          cp -f pkgdir/libsrtp-2.7.0.tar.gz pkgdir/2.7.0.tar.gz 2>/dev/null || true
           xmake g --pkg_searchdirs="$(pwd)/pkgdir"
-
-      - name: Configure
-        run: xmake f -c -y -m release --plat=android --arch=arm64-v8a --ndk=${{ steps.ndk.outputs.ndk-path }} --CROSSDESK_VERSION=1.7.7-custom -v
+      - name: Configure (retry x3)
+        run: |
+          for i in 1 2 3; do
+            echo "=== configure attempt $i ==="
+            if xmake f -c -y -m release --plat=android --arch=arm64-v8a --ndk=${{ steps.ndk.outputs.ndk-path }} --CROSSDESK_VERSION=1.7.7-custom; then
+              echo "configure ok"; exit 0
+            fi
+            sleep 5
+          done
+          echo "configure failed after retries"; exit 1
 
       - name: Build
         run: xmake b -vy crossdesk
