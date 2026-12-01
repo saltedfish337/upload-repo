@@ -23,6 +23,21 @@ jobs:
         with:
           xmake-version: latest
 
+      - name: Cache xmake packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.xmake/packages
+          key: xmake-win-${{ hashFiles('xmake.lua', 'submodules/minirtc/xmake.lua') }}
+          restore-keys: xmake-win-
+
+      - name: Prefetch libsrtp (tag is v2.7.0, repo asks for 2.7.0)
+        shell: bash
+        run: |
+          mkdir -p pkgdir
+          curl -fsSL -o pkgdir/libsrtp-2.7.0.tar.gz https://github.com/cisco/libsrtp/archive/refs/tags/v2.7.0.tar.gz
+          cp pkgdir/libsrtp-2.7.0.tar.gz pkgdir/2.7.0.tar.gz
+          xmake g --pkg_searchdirs="$(pwd)/pkgdir"
+
       - name: Configure
         run: xmake f -c -y -m release --plat=windows --arch=x64 --CROSSDESK_VERSION=1.7.7-custom -v
 
@@ -69,6 +84,20 @@ jobs:
 
       - name: Install android plugin
         run: xmake plugin --install=android || true
+
+      - name: Cache xmake packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.xmake/packages
+          key: xmake-linux-${{ hashFiles('xmake.lua', 'submodules/minirtc/xmake.lua') }}
+          restore-keys: xmake-linux-
+
+      - name: Prefetch libsrtp (tag is v2.7.0, repo asks for 2.7.0)
+        run: |
+          mkdir -p pkgdir
+          curl -fsSL -o pkgdir/libsrtp-2.7.0.tar.gz https://github.com/cisco/libsrtp/archive/refs/tags/v2.7.0.tar.gz
+          cp pkgdir/libsrtp-2.7.0.tar.gz pkgdir/2.7.0.tar.gz
+          xmake g --pkg_searchdirs="$(pwd)/pkgdir"
 
       - name: Configure
         run: xmake f -c -y -m release --plat=android --arch=arm64-v8a --ndk=${{ steps.ndk.outputs.ndk-path }} --CROSSDESK_VERSION=1.7.7-custom -v
