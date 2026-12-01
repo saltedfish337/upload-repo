@@ -120,6 +120,9 @@ if is_plat("windows") and is_arch("x64") then
     -- builds scalar conversion/scaling kernels. clang-cl keeps the MSVC ABI
     -- while enabling the runtime-dispatched SSE/AVX kernels.
     add_requireconfs("libyuv", {configs = {toolchains = "clang-cl"}})
+-- [custom] dav1d's msvc compat stdatomic.h needs __has_include, which MSVC's
+-- legacy C preprocessor rejects on Windows runners; build it with clang-cl.
+add_requireconfs("dav1d", {configs = {toolchains = "clang-cl"}})
 end
 
 add_requires("kcp 1.7")
