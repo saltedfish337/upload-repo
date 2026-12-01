@@ -11,27 +11,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Toolchain info
+        run: |
+          xmake --version
+          python --version
+          clang-cl --version
+        continue-on-error: true
+
       - name: Setup xmake
         uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: latest
 
       - name: Configure
-        run: xmake f -c -y -m release --plat=windows --arch=x64 --CROSSDESK_VERSION=1.7.7-custom
+        run: xmake f -c -y -m release --plat=windows --arch=x64 --CROSSDESK_VERSION=1.7.7-custom -v
 
       - name: Build
         run: xmake b -vy crossdesk
 
       - name: Collect artifacts
+        if: always()
         run: |
           New-Item -ItemType Directory -Force -Path out | Out-Null
-          Get-ChildItem -Path build -Recurse -Filter crossdesk.exe | Copy-Item -Destination out
-          Get-ChildItem out
+          Get-ChildItem -Path build -Recurse -Filter crossdesk.exe -ErrorAction SilentlyContinue | Copy-Item -Destination out
+          Get-ChildItem out -ErrorAction SilentlyContinue
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: crossdesk-win-x64
           path: out/**
+          if-no-files-found: warn
 
   android:
     name: Android arm64
@@ -46,30 +56,35 @@ jobs:
           java-version: '17'
 
       - name: Setup Android NDK
-        run: |
-          echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> $GITHUB_ENV
-          echo "NDK=$ANDROID_NDK_LATEST_HOME" >> $GITHUB_ENV
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r26d
 
       - name: Setup xmake
         uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: latest
 
+      - name: Install android plugin
+        run: xmake plugin --install=android || true
+
       - name: Configure
-        run: |
-          xmake plugin --install=android || true
-          xmake f -c -y -m release --plat=android --arch=arm64 --ndk=$ANDROID_NDK_LATEST_HOME --CROSSDESK_VERSION=1.7.7-custom
+        run: xmake f -c -y -m release --plat=android --arch=arm64 --ndk=${{ steps.ndk.outputs.ndk-path }} --CROSSDESK_VERSION=1.7.7-custom -v
 
       - name: Build
         run: xmake b -vy crossdesk
 
       - name: Collect so
+        if: always()
         run: |
           mkdir -p out
-          find build -name "*.so" -exec cp {} out/ \;
+          find build -name "*.so" -exec cp {} out/ \; 2>/dev/null || true
           ls -la out
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: crossdesk-android-arm64-so
           path: out/**
+          if-no-files-found: warn
